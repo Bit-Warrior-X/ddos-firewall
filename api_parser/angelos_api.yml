@@ -3605,10 +3605,17 @@ components:
         license_type:
           type: string
           description: Current edge license type (l4 / l7 / unified / trial)
+        license_state:
+          type: string
+          enum: [active, past_due, expired, manipulated, clock_rollback]
+          description: Edge-evaluated license state (same values as report_license)
         allows_l4:
           type: boolean
         allows_l7:
           type: boolean
+        config_locked:
+          type: boolean
+          description: True when config pushes must be rejected (423); traffic may continue
         item_count:
           type: integer
           description: len(items)

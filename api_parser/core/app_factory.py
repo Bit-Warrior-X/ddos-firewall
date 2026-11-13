@@ -72,8 +72,9 @@ def initialize_app(start_workers: bool = None):
         info = get_license_info()
         license_check_mod.license_info = info
         print(
-            f"[INIT] License status={info.status} type={info.license_type!r} "
-            f"l4={info.allows_l4} l7={info.allows_l7}",
+            f"[INIT] License status={info.status} state={info.state} "
+            f"type={info.license_type!r} l4={info.allows_l4} l7={info.allows_l7} "
+            f"config_locked={info.config_locked}",
             flush=True,
         )
     except Exception as exc:
@@ -83,13 +84,16 @@ def initialize_app(start_workers: bool = None):
 
     allows_l4 = bool(info and info.allows_l4)
     allows_l7 = bool(info and info.allows_l7)
+    # Expired freeze: keep components, do not pull/apply fresh panel L4 lists.
+    apply_panel_lists = not bool(info and info.config_locked)
 
     if allows_l4:
-        sync_l4_lists_and_start_firewall()
+        sync_l4_lists_and_start_firewall(apply_panel_lists=apply_panel_lists)
     else:
         print("[INIT] Skipping L4 list sync / firewall start (not licensed)", flush=True)
 
     if allows_l7:
+        # Local Redis/config reload is fine under freeze; panel POSTs are 423.
         sync_from_redis_on_startup()
         start_temporary_blacklist_monitor()
         start_cache_hit_sync()

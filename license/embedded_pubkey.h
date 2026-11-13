@@ -3,19 +3,30 @@
 
 /*
  * Vendor license public key, baked into sparta, athens, and angelos.
- * Verification must use this key. A customer-supplied PEM or PUBKEY_PATH
- * is not consulted.
+ *
+ * DORIAN_LICENSE_KEY_MODE:
+ *   embedded — only the compiled-in key (post-cutover)
+ *   dual     — embedded, then PUBKEY_PATH file (default grace / rollout)
+ *   file     — only PUBKEY_PATH (legacy)
  *
  * Regenerate with license/embed_pubkey.sh after rotating license/server_public_key.pem.
  * Never put the private key in this header.
  */
 
-#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+
+#ifndef DORIAN_LICENSE_CLOCK_ROLLBACK
+#define DORIAN_LICENSE_CLOCK_ROLLBACK (-4)
+#endif
+#ifndef DORIAN_CLOCK_SKEW_SEC
+#define DORIAN_CLOCK_SKEW_SEC 300LL
+#endif
 
 static const unsigned char dorian_pubkey_mask[] = {
     0x6d, 0xc3, 0x19, 0xa7, 0x52, 0x0e, 0xb4, 0x88, 0x3f, 0xd1, 0x67, 0x15,
@@ -99,6 +110,146 @@ static EVP_PKEY *dorian_load_embedded_pubkey(void)
     BIO_free(bio);
     memset(pem, 0, sizeof(pem));
     return pk;
+}
+
+/* 0=embedded, 1=dual (default), 2=file */
+static int dorian_pubkey_mode(void)
+{
+    const char *m = getenv("DORIAN_LICENSE_KEY_MODE");
+    if (!m || !*m || strcmp(m, "dual") == 0)
+        return 1;
+    if (strcmp(m, "embedded") == 0)
+        return 0;
+    if (strcmp(m, "file") == 0)
+        return 2;
+    return 1;
+}
+
+static EVP_PKEY *dorian_load_file_pubkey(void)
+{
+    const char *path = getenv("PUBKEY_PATH");
+    FILE *f;
+    EVP_PKEY *pk;
+    if (!path || !*path)
+        return NULL;
+    f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    pk = PEM_read_PUBKEY(f, NULL, NULL, NULL);
+    fclose(f);
+    return pk;
+}
+
+static int dorian_digest_verify(EVP_PKEY *pub, const unsigned char *msg, size_t msg_len,
+                               const unsigned char *sig, size_t sig_len)
+{
+    int ok = 0;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx)
+        return 0;
+    if (EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, pub) != 1)
+        goto done;
+    if (EVP_DigestVerifyUpdate(ctx, msg, msg_len) != 1)
+        goto done;
+    ok = (EVP_DigestVerifyFinal(ctx, sig, sig_len) == 1);
+done:
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
+static int dorian_verify_license_signature(const unsigned char *msg, size_t msg_len,
+                                          const unsigned char *sig, size_t sig_len)
+{
+    int mode = dorian_pubkey_mode();
+    EVP_PKEY *pk;
+    int ok = 0;
+
+    if (mode == 0 || mode == 1) {
+        pk = dorian_load_embedded_pubkey();
+        if (pk) {
+            ok = dorian_digest_verify(pk, msg, msg_len, sig, sig_len);
+            EVP_PKEY_free(pk);
+            if (ok)
+                return 1;
+        }
+        if (mode == 0)
+            return 0;
+    }
+
+    pk = dorian_load_file_pubkey();
+    if (!pk)
+        return 0;
+    ok = dorian_digest_verify(pk, msg, msg_len, sig, sig_len);
+    EVP_PKEY_free(pk);
+    return ok;
+}
+
+static void dorian_clock_state_path(char *out, size_t n, const char *lic_path)
+{
+    const char *slash;
+    size_t dir_len;
+    if (!out || n == 0)
+        return;
+    out[0] = '\0';
+    if (!lic_path || !*lic_path) {
+        snprintf(out, n, "/usr/local/share/dorian/license/edge_clock_state");
+        return;
+    }
+    slash = strrchr(lic_path, '/');
+    if (!slash) {
+        snprintf(out, n, "edge_clock_state");
+        return;
+    }
+    dir_len = (size_t)(slash - lic_path);
+    if (dir_len + 18 >= n) {
+        snprintf(out, n, "/usr/local/share/dorian/license/edge_clock_state");
+        return;
+    }
+    memcpy(out, lic_path, dir_len);
+    out[dir_len] = '\0';
+    snprintf(out + dir_len, n - dir_len, "/edge_clock_state");
+}
+
+static long long dorian_read_max_seen_clock(const char *lic_path)
+{
+    char path[512];
+    FILE *f;
+    long long v = 0;
+    dorian_clock_state_path(path, sizeof(path), lic_path);
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%lld", &v) != 1)
+        v = 0;
+    fclose(f);
+    return v;
+}
+
+static void dorian_write_max_seen_clock(const char *lic_path, long long now_ll)
+{
+    char path[512];
+    FILE *f;
+    long long prev;
+    if (now_ll <= 0)
+        return;
+    prev = dorian_read_max_seen_clock(lic_path);
+    if (now_ll <= prev)
+        return;
+    dorian_clock_state_path(path, sizeof(path), lic_path);
+    f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f, "%lld\n", now_ll);
+    fclose(f);
+}
+
+/* 1 = clock moved backwards past the last successful check. */
+static int dorian_clock_rollback_detected(const char *lic_path, long long now_ll)
+{
+    long long max_seen = dorian_read_max_seen_clock(lic_path);
+    if (max_seen <= 0 || now_ll <= 0)
+        return 0;
+    return now_ll + DORIAN_CLOCK_SKEW_SEC < max_seen;
 }
 
 #endif

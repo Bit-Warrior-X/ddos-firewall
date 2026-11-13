@@ -54,63 +54,68 @@ def panel_list(data):
     return data
 
 
-def sync_l4_lists_and_start_firewall():
+def sync_l4_lists_and_start_firewall(apply_panel_lists: bool = True):
     """
     At API parser startup (L4-licensed only):
-      - Call backend /api/get_blocklist_ips and /api/get_whitelist_ips first.
-      - Only if we get success response(s): init DB, clear tables, then store
-        the response data. On API failure we do not clear or overwrite the DB.
-      - Regardless of API success/failure, start the L4 firewall via CLI.
+      - Optionally call backend block/white list APIs and replace local DB.
+      - Under expired freeze (apply_panel_lists=False), keep existing lists.
+      - Always ensure backend whitelist, then start the L4 firewall if down.
     """
-    print("[INIT] Starting L4 list sync and firewall startup", flush=True)
-
-    token = None
-    try:
-        token = get_token()
-    except Exception as exc:
-        print(f"[INIT] Failed to load token for L4 sync: {exc}", flush=True)
-
-    blocklist_ok = False
-    blocklist_data = None
-    whitelist_ok = False
-    whitelist_data = None
-
-    if token:
-        try:
-            blocklist_ok, blocklist_data = APIClient.fetch_blocklist(token)
-            if not blocklist_ok:
-                print(f"[INIT] fetch_blocklist failed: {blocklist_data}", flush=True)
-        except Exception as exc:
-            print(f"[INIT] Exception during blocklist fetch: {exc}", flush=True)
-
-        try:
-            whitelist_ok, whitelist_data = APIClient.fetch_whitelist(token)
-            if not whitelist_ok:
-                print(f"[INIT] fetch_whitelist failed: {whitelist_data}", flush=True)
-        except Exception as exc:
-            print(f"[INIT] Exception during whitelist fetch: {exc}", flush=True)
-    else:
-        print("[INIT] Skipping L4 list fetch because token is unavailable", flush=True)
+    print(
+        "[INIT] Starting L4 firewall startup"
+        + (" with panel list sync" if apply_panel_lists else " (config locked; keep local lists)"),
+        flush=True,
+    )
 
     try:
         DatabaseManager.init_database()
     except Exception as exc:
         print(f"[INIT] Failed to init firewall DB: {exc}", flush=True)
 
-    # Replace the lists only when both fetches succeeded and look valid, in one
-    # transaction; otherwise keep what sparta already has.
-    blocklist = panel_list(blocklist_data) if blocklist_ok else None
-    whitelist = panel_list(whitelist_data) if whitelist_ok else None
-    if blocklist is not None and whitelist is not None:
-        db_ok, msg = DatabaseManager.replace_lists(blocklist, whitelist)
-        print(f"[INIT] {'Synced L4 lists: ' if db_ok else 'L4 list sync failed: '}{msg}", flush=True)
-    else:
-        print("[INIT] Keeping existing L4 lists (panel lists unavailable or invalid)", flush=True)
+    if apply_panel_lists:
+        token = None
+        try:
+            token = get_token()
+        except Exception as exc:
+            print(f"[INIT] Failed to load token for L4 sync: {exc}", flush=True)
 
-    # Always whitelist L7 upstream backends before XDP attach / restart.
-    # Must run after the whitelist replace (which wipes white_ips) and before Sparta start.
+        blocklist_ok = False
+        blocklist_data = None
+        whitelist_ok = False
+        whitelist_data = None
+
+        if token:
+            try:
+                blocklist_ok, blocklist_data = APIClient.fetch_blocklist(token)
+                if not blocklist_ok:
+                    print(f"[INIT] fetch_blocklist failed: {blocklist_data}", flush=True)
+            except Exception as exc:
+                print(f"[INIT] Exception during blocklist fetch: {exc}", flush=True)
+
+            try:
+                whitelist_ok, whitelist_data = APIClient.fetch_whitelist(token)
+                if not whitelist_ok:
+                    print(f"[INIT] fetch_whitelist failed: {whitelist_data}", flush=True)
+            except Exception as exc:
+                print(f"[INIT] Exception during whitelist fetch: {exc}", flush=True)
+        else:
+            print("[INIT] Skipping L4 list fetch because token is unavailable", flush=True)
+
+        # Replace the lists only when both fetches succeeded and look valid.
+        blocklist = panel_list(blocklist_data) if blocklist_ok else None
+        whitelist = panel_list(whitelist_data) if whitelist_ok else None
+        if blocklist is not None and whitelist is not None:
+            db_ok, msg = DatabaseManager.replace_lists(blocklist, whitelist)
+            print(f"[INIT] {'Synced L4 lists: ' if db_ok else 'L4 list sync failed: '}{msg}", flush=True)
+        else:
+            print("[INIT] Keeping existing L4 lists (panel lists unavailable or invalid)", flush=True)
+    else:
+        print("[INIT] Skipping panel L4 list replace (license config locked)", flush=True)
+
+    # Always whitelist L7 upstream backends in DB before XDP attach / restart.
+    # Under config lock, avoid live Sparta mutations (socket rejects them anyway).
     try:
-        ensure_backend_ips_whitelisted(apply_live=True)
+        ensure_backend_ips_whitelisted(apply_live=apply_panel_lists)
     except Exception as exc:
         print(f"[INIT] Backend whitelist inject failed: {exc}", flush=True)
 

@@ -26,6 +26,8 @@
 #include <ebpf_firewall_utils.h>
 #include "../../../license/embedded_pubkey.h"
 
+volatile sig_atomic_t license_config_locked = 0;
+
 const char *ebpf_sqlite_db_path(void)
 {
     const char *p = getenv(SQLITE_DB_NAME);
@@ -465,21 +467,6 @@ static char* extract_algorithm(char* lic_json) {
     return get_json_string_after_colon(valpos);
 }
 
-/* ---- Verify RSA-SHA256 over payload bytes ---- */
-static int verify_signature(EVP_PKEY* pub, const unsigned char* msg, size_t msg_len,
-                            const unsigned char* sig, size_t sig_len) {
-    int ok = 0;
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx) return 0;
-    if (EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, pub) != 1) goto done;
-    if (EVP_DigestVerifyUpdate(ctx, msg, msg_len) != 1) goto done;
-    ok = (EVP_DigestVerifyFinal(ctx, sig, sig_len) == 1);
-done:
-    EVP_MD_CTX_free(ctx);
-    return ok;
-}
-
-
 /* Convert struct tm (assumed UTC) to time_t without timegm(). */
 static time_t timegm_compat(struct tm *tm_utc) {
     char *old_tz = getenv("TZ");
@@ -548,7 +535,6 @@ static int validate_license_common(const char *real_machine_id,
     char* algo = NULL;
     char* sig_b64 = NULL;
     unsigned char* sig = NULL;
-    EVP_PKEY* pub = NULL;
     char* payload_copy = NULL;
     char* machine_id = NULL;
     char* updated_at = NULL;
@@ -637,19 +623,9 @@ static int validate_license_common(const char *real_machine_id,
         goto cleanup;
     }
 
-    /* Key is compiled in. PUBKEY_PATH and server_public_key.pem are not trusted. */
-    pub = dorian_load_embedded_pubkey();
-    if (!pub) {
-        LOG_E("Failed to load embedded license public key\n");
-        ret = -1;
-        goto cleanup;
-    }
-
-    int verified = verify_signature(pub,
-                                    (const unsigned char*)payload_start,
-                                    payload_len,
-                                    sig, sig_len);
-    if (!verified) {
+    /* Embedded key, with optional PUBKEY_PATH fallback (DORIAN_LICENSE_KEY_MODE=dual). */
+    if (!dorian_verify_license_signature((const unsigned char*)payload_start,
+                                         payload_len, sig, sig_len)) {
         LOG_E("Invalid license file\n");
         ret = -1;
         goto cleanup;
@@ -705,7 +681,7 @@ static int validate_license_common(const char *real_machine_id,
     LOG_I("License : %s mode\n", license_type);
 
     if (reject_l7_for_l4_firewall && strcmp(license_type, "l7") == 0) {
-        ret = -2;
+        ret = -1;
         LOG_E("License : License is not supported for L4 firewall\n");
         goto cleanup;
     }
@@ -722,6 +698,12 @@ static int validate_license_common(const char *real_machine_id,
     long long expiry_ll  = created_ll + (long long)duration * SECS_PER_DAY;
     long long now_ll = (long long)time(NULL);
 
+    if (dorian_clock_rollback_detected(lic_path, now_ll)) {
+        LOG_E("License : clock rollback detected\n");
+        ret = DORIAN_LICENSE_CLOCK_ROLLBACK;
+        goto cleanup;
+    }
+
     if (now_ll >= expiry_ll) {
         ret = -2;
         LOG_W("License : Expired, please purchase new license\n");
@@ -735,11 +717,11 @@ static int validate_license_common(const char *real_machine_id,
     }
     LOG_I("License : %lld days left\n", days_left);
 
+    dorian_write_max_seen_clock(lic_path, now_ll);
     ret = 0;
 
 cleanup:
     fill_license_info(out, ret, feature, license_type, days_left);
-    if (pub) EVP_PKEY_free(pub);
     free(machine_id);
     free(updated_at);
     free(license_type);

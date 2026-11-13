@@ -17,6 +17,7 @@
 
 static int srv_fd = -1;
 extern volatile sig_atomic_t exiting;
+extern volatile sig_atomic_t license_config_locked;
 extern struct stats_config global_receive_stats;
 extern struct stats_config global_passed_stats;
 extern struct fixed_ip_pkt_stats global_max_ip_pkt_stats;
@@ -853,6 +854,40 @@ static const struct cmd_entry cmds[] = {
     {"TRAFFIC_STATS", handle_traffic_stats, 0},
 };
 
+static int cmd_is_readonly(const char *name)
+{
+    if (!name)
+        return 0;
+    if (!strncasecmp(name, "STATS", 5))
+        return 1;
+    if (!strncasecmp(name, "LIST_", 5))
+        return 1;
+    if (!strncasecmp(name, "GET_", 4))
+        return 1;
+    if (!strcasecmp(name, "HEALTH_CHECK"))
+        return 1;
+    if (!strcasecmp(name, "TRAFFIC_TIMESTAMPS"))
+        return 1;
+    if (!strcasecmp(name, "TRAFFIC_STATS"))
+        return 1;
+    return 0;
+}
+
+/* Runtime block updates (e.g. L7 escalate) stay allowed under expired freeze.
+ * Panel threshold/geo/list config remains locked. */
+static int cmd_allowed_when_locked(const char *name)
+{
+    if (cmd_is_readonly(name))
+        return 1;
+    if (!strcasecmp(name, "ADD_BLOCK_IP"))
+        return 1;
+    if (!strcasecmp(name, "CLEAR_BLOCK_IP"))
+        return 1;
+    if (!strcasecmp(name, "CLEAR_BLOCK_IP_ALL"))
+        return 1;
+    return 0;
+}
+
 static void dispatch(int cfd, char *line) {
     /* Tokenize in‑place */
     char *argv[10] = {0};
@@ -864,6 +899,10 @@ static void dispatch(int cfd, char *line) {
 
     for (size_t i = 0; i < sizeof cmds / sizeof *cmds; ++i) {
         if (strcasecmp(argv[0], cmds[i].name) == 0) {
+            if (license_config_locked && !cmd_allowed_when_locked(cmds[i].name)) {
+                reply(cfd, "ERR license locked\n");
+                return;
+            }
             if (cmds[i].cfg)
                 pthread_mutex_lock(&fw_cfg_lock);
             cmds[i].fn(cfd, argv, argc);

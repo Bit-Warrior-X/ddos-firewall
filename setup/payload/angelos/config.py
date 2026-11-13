@@ -14,8 +14,10 @@ FIREWALL_CONFIG_PATH = str(BASE_EBPF_FIREWALL_DIR / "firewall.config")
 FIREWALL_DB_NAME = str(BASE_EBPF_FIREWALL_DIR / "firewall_control.db")
 TOKEN_FILE = str(BASE_LICENSE_DIR / "token")
 LICENSE_FILE = str(BASE_LICENSE_DIR / "license.lic")
-# Not used for verification. The public key is compiled into the binaries.
+# Dual-run fallback PEM when DORIAN_LICENSE_KEY_MODE=dual.
 PUBKEY_FILE = str(BASE_LICENSE_DIR / "server_public_key.pem")
+LICENSE_KEY_MODE = "dual"
+LICENSE_PAST_DUE_DAYS = 3
 LICENSE_CHECK_INTERVAL = 10
 SPARTA_SERVICE = "sparta.service"
 L7_SERVICE = "athens.service"

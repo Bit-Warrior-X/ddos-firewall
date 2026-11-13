@@ -372,13 +372,11 @@ ngx_http_report_ip_handler(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    if (lcf->license_status == -2) {
+    /* Expired freeze keeps reporting; hard-fail on manipulated (-1) / rollback (-4). */
+    if (lcf->license_status == -1 || lcf->license_status == -4) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "l7 license is expired");
-        return NGX_DECLINED;
-    } else if (lcf->license_status == -1) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "l7 license is invalid or manipulated by user");
+                      "l7 license invalid or manipulated (status=%i)",
+                      lcf->license_status);
         return NGX_DECLINED;
     }
 

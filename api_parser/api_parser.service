@@ -9,6 +9,9 @@ Group=root
 WorkingDirectory=/usr/local/share/dorian/angelos
 Environment=PYTHONUNBUFFERED=1
 Environment="LICENSE_PATH=/usr/local/share/dorian/license/license.lic"
+# Dual-run fallback until DORIAN_LICENSE_KEY_MODE=embedded cutover.
+Environment="PUBKEY_PATH=/usr/local/share/dorian/license/server_public_key.pem"
+Environment="DORIAN_LICENSE_KEY_MODE=dual"
 
 ExecStart= /usr/local/share/dorian/angelos/venv/bin/python app.py
 

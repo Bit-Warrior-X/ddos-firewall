@@ -1934,13 +1934,15 @@ ngx_int_t ngx_http_acl_process_acl_id(ngx_http_request_t* r, int acl_id) {
         return NGX_DECLINED;
     }
 
+    /* Expired (-2): keep serving last config (order freeze).
+     * Manipulated (-1) / clock rollback (-4): hard fail. */
     if (lcf->license_status == -2) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, 
-                      "l7 license is expired");
-        return ACL_RETURN_NO_LICENSE;
-    } else if (lcf->license_status == -1) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, 
-                      "l7 license is invalid or mainuplated by user");
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "l7 license expired; continuing with last config");
+    } else if (lcf->license_status == -1 || lcf->license_status == -4) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "l7 license invalid or manipulated (status=%i)",
+                      lcf->license_status);
         return ACL_RETURN_NO_LICENSE;
     }
     

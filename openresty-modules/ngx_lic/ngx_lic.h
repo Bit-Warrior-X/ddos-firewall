@@ -5,9 +5,10 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
-#define LICENSE_OK          0
-#define LICENSE_ERROR      -1
-#define LICENSE_EXPIRED    -2
+#define LICENSE_OK               0
+#define LICENSE_ERROR           -1
+#define LICENSE_EXPIRED         -2
+#define LICENSE_CLOCK_ROLLBACK  -4
 
 typedef struct {
     ngx_int_t license_status;

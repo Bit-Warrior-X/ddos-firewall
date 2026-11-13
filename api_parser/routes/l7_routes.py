@@ -15,29 +15,32 @@ from flask import Blueprint, request, jsonify
 import config
 from core import license_check as license_check_mod
 from core.backend_whitelist import ensure_backend_ips_whitelisted
-from core.license_check import get_license_info
+from core.license_check import current_license_info, license_gate_response
 from core.redis_client import RedisClient
 from utils.auth import token_required, extract_token, get_token, token_matches
 from utils.validators import validate_url
 
 l7_bp = Blueprint('l7', __name__, url_prefix='/API/L7')
 
+@l7_bp.before_request
+def _l7_license_gate():
+    # GETs stay available during expired freeze; POSTs that change sites/WAF lock.
+    write = request.method != "GET"
+    return license_gate_response("l7", write=write)
+
 
 def _l7_licensed():
-    info = license_check_mod.license_info
-    if info is None:
-        try:
-            info = get_license_info()
-            license_check_mod.license_info = info
-        except Exception:
-            return False
-    return bool(info.allows_l7)
+    info = current_license_info()
+    return bool(info and info.allows_l7)
 
 
 def _l7_license_error():
+    info = current_license_info()
     return jsonify({
         "status": "error",
         "message": "L7 not allowed for current license type",
+        "license_type": getattr(info, "license_type", "") or "",
+        "license_state": getattr(info, "state", "") or "",
     }), 403
 
 

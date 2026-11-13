@@ -10,10 +10,24 @@ from core.database import DatabaseManager
 from core.api_client import APIClient
 from core.backend_whitelist import ensure_backend_ips_whitelisted
 from core.initializer import panel_list
+from core.license_check import license_gate_response
 from utils.auth import token_required
 import config
 
 l4_bp = Blueprint('l4', __name__, url_prefix='/API/L4')
+
+# Read-only under expired freeze; everything else is a config mutation.
+_L4_READ_ONLY_ENDPOINTS = frozenset({
+    "get_blocklist",
+    "l4_firewall_data",
+})
+
+
+@l4_bp.before_request
+def _l4_license_gate():
+    endpoint = (request.endpoint or "").rsplit(".", 1)[-1]
+    write = endpoint not in _L4_READ_ONLY_ENDPOINTS
+    return license_gate_response("l4", write=write)
 
 _GEO_NAME_TO_ISO_CACHE = {}
 

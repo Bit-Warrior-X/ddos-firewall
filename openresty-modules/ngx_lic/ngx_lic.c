@@ -453,21 +453,6 @@ static char* extract_algorithm(char* lic_json) {
     return get_json_string_after_colon(valpos);
 }
 
-/* ---- Verify RSA-SHA256 over payload bytes ---- */
-static int verify_signature(EVP_PKEY* pub, const unsigned char* msg, size_t msg_len,
-                            const unsigned char* sig, size_t sig_len) {
-    int ok = 0;
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx) return 0;
-    if (EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, pub) != 1) goto done;
-    if (EVP_DigestVerifyUpdate(ctx, msg, msg_len) != 1) goto done;
-    ok = (EVP_DigestVerifyFinal(ctx, sig, sig_len) == 1);
-done:
-    EVP_MD_CTX_free(ctx);
-    return ok;
-}
-
-
 /* Convert struct tm (assumed UTC) to time_t without timegm(). */
 static time_t timegm_compat(struct tm *tm_utc) {
     char *old_tz = getenv("TZ");
@@ -565,28 +550,20 @@ ngx_int_t get_license_status() {
         return -1;
     }
 
-    /* Key is compiled in. PUBKEY_PATH and server_public_key.pem are not trusted. */
-    EVP_PKEY* pub = dorian_load_embedded_pubkey();
-    if (!pub) {
-        fprintf(stderr,"Failed to load embedded license public key\n");
+    /* Embedded key, with optional PUBKEY_PATH fallback (DORIAN_LICENSE_KEY_MODE=dual). */
+    if (!dorian_verify_license_signature((const unsigned char*)payload_start,
+                                         payload_len, sig, sig_len)) {
+        fprintf(stderr,"Invalid license file\n");
         free(sig); free(sig_b64); free(algo); free(lic_b64); free(lic_json_bin); free(lic_json);
         return -1;
     }
 
-    int verified = verify_signature(pub,
-                                    (const unsigned char*)payload_start,
-                                    payload_len,
-                                    sig, sig_len);
-
-    if (!verified) {
-        fprintf(stderr,"Invalid license file\n");
-        return -1;
-    }
-
-    //printf("Signature: %s\n", verified ? "VALID" : "INVALID");
-
     /* Optional: parse fields inside payload for convenience */
     char* payload_copy = (char*)malloc(payload_len + 1);
+    if (!payload_copy) {
+        free(sig); free(sig_b64); free(algo); free(lic_b64); free(lic_json_bin); free(lic_json);
+        return -1;
+    }
     memcpy(payload_copy, payload_start, payload_len);
     payload_copy[payload_len] = '\0';
 
@@ -610,8 +587,6 @@ ngx_int_t get_license_status() {
     pos = find_key(payload_copy, "\"feature\"");
     if (pos) feature = get_json_int_after_colon(pos, &oknum);
 
-    //printf("Payload (raw JSON): %.*s\n", (int)payload_len, payload_start);
-    //printf("Fields:\n");
     fprintf(stdout,"  machine_id   : %s\n", machine_id ? machine_id : "(none)");
     fprintf(stdout,"  updated_at   : %s\n", updated_at ? updated_at : "(none)");
     fprintf(stdout,"  duration     : %d\n", duration);
@@ -622,25 +597,31 @@ ngx_int_t get_license_status() {
     if (machine_id && strncmp(real_machine_id, machine_id, strlen(real_machine_id)) == 0) {
         if (!license_type) goto cleanup;
         fprintf(stdout,"License : %s mode\n", license_type);
-        if (strcmp(license_type, "l4") == 0) {
-            ret = -2;
+        /* Athens only for l7 / unified / trial. Wrong type is not "expired". */
+        if (strcmp(license_type, "l7") != 0 &&
+            strcmp(license_type, "unified") != 0 &&
+            strcmp(license_type, "trial") != 0) {
+            ret = -1;
             fprintf(stderr,"License : License is not supported for L7 firewall\n");
             goto cleanup;
         }
-        
+
         time_t created_utc;
         if (!parse_iso8601_utc(updated_at, &created_utc)) {
             fprintf(stderr,"invalid date_string (expect UTC like 2025-09-25T01:36:01Z)\n");
             goto cleanup;
         }
 
-        /* Compute expiry = created + duration_days * 86400 */
         const long long SECS_PER_DAY = 86400LL;
         long long created_ll = (long long)created_utc;
         long long expiry_ll  = created_ll + (long long)duration * SECS_PER_DAY;
+        long long now_ll = (long long)time(NULL);
 
-        time_t now = time(NULL);
-        long long now_ll = (long long)now;
+        if (dorian_clock_rollback_detected(lic_path, now_ll)) {
+            ret = DORIAN_LICENSE_CLOCK_ROLLBACK;
+            fprintf(stderr,"License : clock rollback detected\n");
+            goto cleanup;
+        }
 
         if (now_ll >= expiry_ll) {
             ret = -2;
@@ -650,19 +631,17 @@ ngx_int_t get_license_status() {
 
         long long rem_secs = expiry_ll - now_ll;
         long long days_left = (rem_secs + SECS_PER_DAY - 1) / SECS_PER_DAY;
-
-        if (days_left < 0) days_left = 0; /* just in case */
+        if (days_left < 0) days_left = 0;
         fprintf(stdout,"License : %lld days left\n", days_left);
 
+        dorian_write_max_seen_clock(lic_path, now_ll);
         ret = 0;
         goto cleanup;
     }
 
     fprintf(stderr,"Machine id is different\n");
-    
+
 cleanup:
-    /* Cleanup */
-    EVP_PKEY_free(pub);
     free(machine_id); free(updated_at); free(license_type);
     free(payload_copy);
     free(sig); free(sig_b64); free(algo);

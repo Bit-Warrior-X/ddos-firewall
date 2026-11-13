@@ -1527,19 +1527,34 @@ static void * license_check_worker(void * arg)
                 sleep(5);
                 continue;
             } else if (ret == -2) {
-                const char * message = "command:report_license\ndata:expired\n";
+                /* Order freeze: keep protecting with last config, lock mutations. */
+                if (!license_config_locked) {
+                    const char * message = "command:report_license\ndata:expired\n";
+                    send_message_to_api_parser(message);
+                    LOG_W("License expired: freezing L4 config updates\n");
+                }
+                license_config_locked = 1;
+                transient_failures = 0;
+                sleep(LICENSE_CHECK_INTERVAL);
+                continue;
+            } else if (ret == -4) {
+                const char * message = "command:report_license\ndata:clock_rollback\n";
                 send_message_to_api_parser(message);
             } else {
                 const char * message = "command:report_license\ndata:manipulated\n";
                 send_message_to_api_parser(message);
             }
-            
+
             LOG_D("Exit process\n");
             exiting = 1;
             kill(getpid(), SIGINT);
 
             break;
         }
+        if (license_config_locked) {
+            LOG_I("License valid again: unlocking L4 config updates\n");
+        }
+        license_config_locked = 0;
         transient_failures = 0;
         sleep(LICENSE_CHECK_INTERVAL);
     }
@@ -1688,8 +1703,15 @@ int main(int argc, char **argv) {
     struct ring_buffer *ringbuf = NULL;
     struct ring_buffer *fixed_ip_ringbuf = NULL;
 
-    if (get_license_status() < 0) {
-        return 1;
+    {
+        int boot_lic = get_license_status();
+        if (boot_lic == -2) {
+            /* Expired freeze: start with last config, reject mutations. */
+            license_config_locked = 1;
+            LOG_W("Starting with expired license; L4 config updates locked\n");
+        } else if (boot_lic < 0) {
+            return 1;
+        }
     }
 
     // Open the BPF object file (compiled from xdp_prog.c).

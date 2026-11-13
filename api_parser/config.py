@@ -14,8 +14,13 @@ FIREWALL_CONFIG_PATH = str(BASE_EBPF_FIREWALL_DIR / "firewall.config")
 FIREWALL_DB_NAME = str(BASE_EBPF_FIREWALL_DIR / "firewall_control.db")
 TOKEN_FILE = str(BASE_LICENSE_DIR / "token")
 LICENSE_FILE = str(BASE_LICENSE_DIR / "license.lic")
-# Not used for verification. The public key is compiled into the binaries.
+# Dual-run fallback PEM (DORIAN_LICENSE_KEY_MODE=dual). Ignored after cutover
+# when LICENSE_KEY_MODE=embedded.
 PUBKEY_FILE = str(BASE_LICENSE_DIR / "server_public_key.pem")
+# embedded | dual | file — see license/embedded_pubkey.h
+LICENSE_KEY_MODE = os.environ.get("DORIAN_LICENSE_KEY_MODE", "dual").strip() or "dual"
+# report_license "past_due" when days_left <= this while still cryptographically valid
+LICENSE_PAST_DUE_DAYS = int(os.environ.get("LICENSE_PAST_DUE_DAYS", "3"))
 LICENSE_CHECK_INTERVAL = 10
 SPARTA_SERVICE = "sparta.service"
 L7_SERVICE = "athens.service"
