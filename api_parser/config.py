@@ -6,6 +6,11 @@ from pathlib import Path
 # Base paths (Sparta L4 install layout)
 BASE_EBPF_FIREWALL_DIR = Path("/usr/local/share/dorian/sparta")
 BASE_LICENSE_DIR = Path("/usr/local/share/dorian/license")
+# Unified entitlement tree (dorian.v2 .dlic + classic bridge.lic).
+# See license/DORIAN_V2_SPEC.md.
+COMPONENT_LICENSES_DIR = Path(
+    os.environ.get("DORIAN_COMPONENT_LICENSES_DIR", "/usr/local/share/dorian/licenses")
+)
 
 # File paths
 FIFO_PATH = "/tmp/firewall_to_api_parser.fifo"
@@ -13,14 +18,26 @@ UNIX_DGRAM_PATH = "/tmp/firewall_to_api_parser.sock"
 FIREWALL_CONFIG_PATH = str(BASE_EBPF_FIREWALL_DIR / "firewall.config")
 FIREWALL_DB_NAME = str(BASE_EBPF_FIREWALL_DIR / "firewall_control.db")
 TOKEN_FILE = str(BASE_LICENSE_DIR / "token")
+# Sparta/Athens LICENSE_PATH — symlink to licenses/bridge.lic after migrate.
 LICENSE_FILE = str(BASE_LICENSE_DIR / "license.lic")
+BRIDGE_LICENSE_FILE = str(
+    Path(os.environ.get("DORIAN_BRIDGE_LICENSE_FILE", str(COMPONENT_LICENSES_DIR / "bridge.lic")))
+)
+EDGE_DLIC_FILE = str(COMPONENT_LICENSES_DIR / "edge.dlic")
 # Dual-run fallback PEM (DORIAN_LICENSE_KEY_MODE=dual). Ignored after cutover
 # when LICENSE_KEY_MODE=embedded.
 PUBKEY_FILE = str(BASE_LICENSE_DIR / "server_public_key.pem")
 # embedded | dual | file — see license/embedded_pubkey.h
 LICENSE_KEY_MODE = os.environ.get("DORIAN_LICENSE_KEY_MODE", "dual").strip() or "dual"
-# report_license "past_due" when days_left <= this while still cryptographically valid
-LICENSE_PAST_DUE_DAYS = int(os.environ.get("LICENSE_PAST_DUE_DAYS", "3"))
+# Days after license.lic expiry before edge freeze / config lock (panel past_due).
+LICENSE_PAST_DUE_GRACE_DAYS = int(os.environ.get("LICENSE_PAST_DUE_GRACE_DAYS", "14"))
+# None = auto (enforce once any sites/*.lic exists); True/False to force.
+_site_enforce = os.environ.get("SITE_LICENSE_ENFORCE", "").strip().lower()
+SITE_LICENSE_ENFORCE = (
+    True if _site_enforce in ("1", "true", "yes", "on")
+    else False if _site_enforce in ("0", "false", "no", "off")
+    else None
+)
 LICENSE_CHECK_INTERVAL = 10
 SPARTA_SERVICE = "sparta.service"
 L7_SERVICE = "athens.service"

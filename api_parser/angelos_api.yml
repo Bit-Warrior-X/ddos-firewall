@@ -27,6 +27,8 @@ info:
     - `/API/L7/*` — Layer 7 WAF, cache, upstream, compress (angelos)
     - `/API/L4/*` — Layer 4 firewall whitelist/blacklist and config (same agent
       port by default; paths configurable in Dorian `config.json`)
+    - `/API/license/*` — classic `license.lic` deploy, component-file status,
+      and per-site entitlement files (`sites/<id>.lic`)
 
     **Edge → panel sync (outbound)**
 
@@ -61,6 +63,109 @@ tags:
       by the **panel**, not by the edge agent.
 
 paths:
+  /API/license/status:
+    get:
+      tags: [License]
+      summary: Edge license + component-file snapshot
+      description: |
+        Returns classic license validation state plus materialized
+        `node.lic` / `sparta.lic` / `athens.lic` / `sites/*.lic` status.
+        `license_state` is one of `active`, `past_due`, `expired`,
+        `manipulated`, `clock_rollback`.
+      security: [{ edgeToken: [] }]
+      responses:
+        "200":
+          description: License snapshot
+    post:
+      tags: [License]
+      summary: Edge license + component-file snapshot
+      security: [{ edgeToken: [] }]
+      responses:
+        "200":
+          description: License snapshot
+
+  /API/license/deploy:
+    post:
+      tags: [License]
+      summary: Deploy dorian.v2 entitlements + classic bridge
+      description: |
+        Preferred body uses `format=dorian.v2` with signed `edge` /
+        `components` tokens and a classic `bridge_license` for Sparta/Athens.
+        Writes under `/usr/local/share/dorian/licenses/`, keeps
+        `license/license.lic` as a symlink to `bridge.lic`, then applies
+        start/stop immediately.
+      security: [{ edgeToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token: { type: string }
+                format: { type: string, enum: [dorian.v2] }
+                edge: { type: string, description: dorian.v2 edge token }
+                components:
+                  type: object
+                  properties:
+                    node: { type: string }
+                    sparta: { type: string }
+                    athens: { type: string }
+                bridge_license: { type: string, description: classic license.lic body }
+                bridge_license_encoding: { type: string, enum: [plain, base64], default: plain }
+                license: { type: string, description: legacy classic-only body }
+                license_encoding: { type: string, enum: [plain, base64], default: plain }
+      responses:
+        "200":
+          description: Deployed and applied
+        "400":
+          description: Validation failed
+
+  /API/license/sites:
+    get:
+      tags: [License]
+      summary: List site entitlement files on this edge
+      security: [{ edgeToken: [] }]
+      responses:
+        "200":
+          description: Site license list
+    post:
+      tags: [License]
+      summary: Install or replace sites/<site_id>.lic
+      security: [{ edgeToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [site_id, license]
+              properties:
+                token: { type: string }
+                site_id: { type: integer }
+                license:
+                  type: object
+                  description: Site entitlement JSON (SITE_OWN / SITE_PLATFORM)
+      responses:
+        "200":
+          description: Installed
+        "423":
+          description: Edge config locked
+
+  /API/license/sites/{site_id}:
+    delete:
+      tags: [License]
+      summary: Remove a site entitlement file
+      security: [{ edgeToken: [] }]
+      parameters:
+        - name: site_id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Removed
+
   /report_edge_metrics:
     post:
       servers:

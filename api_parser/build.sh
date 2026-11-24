@@ -56,6 +56,13 @@ if [[ -f "${SCRIPT_DIR}/requirements.txt" ]]; then
     cp "${SCRIPT_DIR}/requirements.txt" "${PAYLOAD_DIR}/"
 fi
 
+# Platform public key for dorian.v2 verify (same PEM used by embed_pubkey.sh).
+# Edge may also keep per-machine server_public_key.pem for classic dual-run.
+PLATFORM_PUB="${PROJECT_ROOT}/license/server_public_key.pem"
+if [[ -f "${PLATFORM_PUB}" ]]; then
+  cp "${PLATFORM_PUB}" "${PAYLOAD_DIR}/platform_public_key.pem"
+fi
+
 if [[ -f "${SCRIPT_DIR}/api_parser.service" ]]; then
     cp "${SCRIPT_DIR}/api_parser.service" "${PAYLOAD_DIR}/angelos.service"
 fi

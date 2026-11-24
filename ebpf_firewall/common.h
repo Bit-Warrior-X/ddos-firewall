@@ -19,6 +19,8 @@
 #define PUBKEY_PATH                 "PUBKEY_PATH"
 #define LICENSE_PATH                "LICENSE_PATH"
 #define LICENSE_CHECK_INTERVAL      60
+/* Panel past_due window after license.lic expiry before edge freeze (days). */
+#define LICENSE_PAST_DUE_GRACE_DAYS 14
 
 #define LICENSE_FEATURE_L4          1
 #define LICENSE_FEATURE_L7          2

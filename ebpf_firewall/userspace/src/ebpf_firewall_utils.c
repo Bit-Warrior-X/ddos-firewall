@@ -506,13 +506,15 @@ static int is_supported_license_type(const char *license_type) {
 }
 
 static void fill_license_info(license_info_t *out, int status, int feature,
-                              const char *license_type, long long days_left) {
+                              const char *license_type, long long days_left,
+                              long long days_overdue) {
     if (!out) {
         return;
     }
     out->status = status;
     out->feature = feature;
     out->days_left = days_left;
+    out->days_overdue = days_overdue;
     out->license_type[0] = '\0';
     if (license_type) {
         snprintf(out->license_type, sizeof(out->license_type), "%s", license_type);
@@ -544,6 +546,7 @@ static int validate_license_common(const char *real_machine_id,
     int duration = 0;
     int feature = 0;
     long long days_left = 0;
+    long long days_overdue = 0;
 
     if (out) {
         memset(out, 0, sizeof(*out));
@@ -705,8 +708,13 @@ static int validate_license_common(const char *real_machine_id,
     }
 
     if (now_ll >= expiry_ll) {
+        long long overdue_secs = now_ll - expiry_ll;
+        days_overdue = (overdue_secs + SECS_PER_DAY - 1) / SECS_PER_DAY;
+        if (days_overdue < 1) {
+            days_overdue = 1;
+        }
         ret = -2;
-        LOG_W("License : Expired, please purchase new license\n");
+        LOG_W("License : Expired (%lld days overdue)\n", days_overdue);
         goto cleanup;
     }
 
@@ -721,7 +729,7 @@ static int validate_license_common(const char *real_machine_id,
     ret = 0;
 
 cleanup:
-    fill_license_info(out, ret, feature, license_type, days_left);
+    fill_license_info(out, ret, feature, license_type, days_left, days_overdue);
     free(machine_id);
     free(updated_at);
     free(license_type);
@@ -744,7 +752,7 @@ int get_license_info(license_info_t *out) {
 
     if (get_machine_id(real_machine_id) < 0) {
         LOG_E("Failed to get machine id of this device\n");
-        fill_license_info(out, -1, 0, NULL, 0);
+        fill_license_info(out, -1, 0, NULL, 0, 0);
         return -1;
     }
 

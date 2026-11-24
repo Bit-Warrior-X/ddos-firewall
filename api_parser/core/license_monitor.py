@@ -1,10 +1,10 @@
 # core/license_monitor.py
-"""Periodic license validation and license_type-based service enforcement.
+"""Periodic license validation, component-file materialization, service enforcement.
 
-Policy (order-driven licensing, near-term):
-  - active / past_due: run Sparta/Athens per license_type; accept config
-  - expired: freeze — keep matching components running with last config;
-    Angelos rejects config pushes (423); Sparta locks unix mutations
+Policy (LICENSE_LOGIC.md + EDGE_COMPONENT_LICENSES.md):
+  - active: full run per license_type; component files present
+  - past_due (0–14d after license.lic expiry): keep running; config still allowed
+  - expired (after grace): freeze — keep matching components; reject config (423)
   - manipulated / clock_rollback: hard-stop Sparta and Athens
 """
 import os
@@ -40,8 +40,7 @@ _last_l4_allowed: Optional[bool] = None
 _last_l7_allowed: Optional[bool] = None
 
 
-def _report_license_state(state: str) -> None:
-    """Tell the panel the edge license truth (active/past_due/expired/...)."""
+def _report_license_state(state: str, extra: Optional[dict] = None) -> None:
     global _last_reported_state
 
     with _lock:
@@ -59,6 +58,8 @@ def _report_license_state(state: str) -> None:
         "data": state,
         "token": token,
     }
+    if extra:
+        payload["components"] = extra
     try:
         if APIClient.send_report_xdp(payload):
             print(f"[LICENSE_MONITOR] Reported license state to backend: {state}")
@@ -107,7 +108,6 @@ def _sync_escalate() -> None:
 
 
 def _enforce_service_access(info: LicenseInfo) -> None:
-    """Start/stop Sparta and Athens from license_type and hard-fail vs freeze."""
     global _last_l4_allowed, _last_l7_allowed
 
     if info.is_hard_fail:
@@ -121,10 +121,12 @@ def _enforce_service_access(info: LicenseInfo) -> None:
 
     if l4_allowed != _last_l4_allowed:
         if l4_allowed:
-            print(
-                "[LICENSE_MONITOR] L4 allowed; whitelisting backends then starting sparta"
-                + (" (expired freeze)" if info.state == STATE_EXPIRED else "")
-            )
+            suffix = ""
+            if info.state == STATE_EXPIRED:
+                suffix = " (expired freeze)"
+            elif info.state == STATE_PAST_DUE:
+                suffix = " (past_due)"
+            print(f"[LICENSE_MONITOR] L4 allowed; starting sparta{suffix}")
             try:
                 ensure_backend_ips_whitelisted(apply_live=False)
             except Exception as exc:
@@ -138,10 +140,12 @@ def _enforce_service_access(info: LicenseInfo) -> None:
 
     if l7_allowed != _last_l7_allowed:
         if l7_allowed:
-            print(
-                "[LICENSE_MONITOR] L7 allowed; starting athens"
-                + (" (expired freeze)" if info.state == STATE_EXPIRED else "")
-            )
+            suffix = ""
+            if info.state == STATE_EXPIRED:
+                suffix = " (expired freeze)"
+            elif info.state == STATE_PAST_DUE:
+                suffix = " (past_due)"
+            print(f"[LICENSE_MONITOR] L7 allowed; starting athens{suffix}")
             if l4_allowed:
                 try:
                     ensure_backend_ips_whitelisted(apply_live=True)
@@ -166,12 +170,13 @@ def _run_monitor() -> None:
     print(
         f"[LICENSE_MONITOR] pid={pid} thread={thread_name} "
         f"starting (interval={CHECK_INTERVAL_SEC}s, "
-        f"key_mode={os.environ.get('DORIAN_LICENSE_KEY_MODE', 'dual')})"
+        f"key_mode={os.environ.get('DORIAN_LICENSE_KEY_MODE', 'dual')}, "
+        f"grace_days={getattr(config, 'LICENSE_PAST_DUE_GRACE_DAYS', 14)})"
     )
 
     while True:
         try:
-            info = get_license_info()
+            info = get_license_info(materialize=True)
         except Exception as exc:
             print(f"[LICENSE_MONITOR] License check error: {exc}")
             time.sleep(CHECK_INTERVAL_SEC)
@@ -181,8 +186,6 @@ def _run_monitor() -> None:
         global _last_status
 
         if ret == STATUS_TRANSIENT:
-            # Keep the last definitive license_info so API gates / escalate
-            # do not flap to "not allowed" on FD pressure.
             transient_failures += 1
             if transient_failures == 1 or (transient_failures % 10) == 0:
                 print(
@@ -193,23 +196,18 @@ def _run_monitor() -> None:
             continue
 
         if ret != _last_status:
-            if ret == 0:
-                print(
-                    f"[LICENSE_MONITOR] License {info.state} "
-                    f"(type={info.license_type}, days_left={info.days_left})"
-                )
-            else:
-                print(
-                    f"[LICENSE_MONITOR] License check failed "
-                    f"(ret={ret} state={info.state} type={info.license_type!r})"
-                )
+            print(
+                f"[LICENSE_MONITOR] License {info.state} "
+                f"(status={ret} type={info.license_type!r} "
+                f"days_left={info.days_left} overdue={info.days_overdue} "
+                f"locked={info.config_locked})"
+            )
             _last_status = ret
 
         license_check_mod.license_info = info
 
         transient_failures = 0
         _enforce_service_access(info)
-        # Report classified state on change (active/past_due/expired/...).
         if info.state in (
             STATE_ACTIVE,
             STATE_PAST_DUE,
@@ -217,12 +215,54 @@ def _run_monitor() -> None:
             STATE_MANIPULATED,
             STATE_CLOCK_ROLLBACK,
         ):
-            _report_license_state(info.state)
+            extra = None
+            if isinstance(info.components, dict) and info.components:
+                extra = {
+                    "files": (info.components.get("files") or {}),
+                    "sites": (info.components.get("sites") or {}),
+                }
+            _report_license_state(info.state, extra=extra)
         time.sleep(CHECK_INTERVAL_SEC)
 
 
+def apply_license_now(info: LicenseInfo, *, force: bool = True) -> None:
+    """Apply a just-validated license immediately (deploy / status refresh).
+
+    Rematerialization is done by get_license_info(materialize=True) before call.
+    This starts/stops Sparta/Athens and reports without waiting for the poll loop.
+    """
+    global _last_reported_state, _last_l4_allowed, _last_l7_allowed, _last_status
+
+    license_check_mod.license_info = info
+    if force:
+        _last_l4_allowed = None
+        _last_l7_allowed = None
+        _last_reported_state = None
+        _last_status = info.status
+
+    print(
+        f"[LICENSE_MONITOR] apply_license_now state={info.state} "
+        f"type={info.license_type!r} l4={info.allows_l4} l7={info.allows_l7} "
+        f"locked={info.config_locked} force={force}"
+    )
+    _enforce_service_access(info)
+    if info.state in (
+        STATE_ACTIVE,
+        STATE_PAST_DUE,
+        STATE_EXPIRED,
+        STATE_MANIPULATED,
+        STATE_CLOCK_ROLLBACK,
+    ):
+        extra = None
+        if isinstance(info.components, dict) and info.components:
+            extra = {
+                "files": (info.components.get("files") or {}),
+                "sites": (info.components.get("sites") or {}),
+            }
+        _report_license_state(info.state, extra=extra)
+
+
 def start_license_monitor():
-    """Start the periodic license monitor in a daemon thread."""
     thread = threading.Thread(target=_run_monitor, daemon=True, name="license_monitor")
     thread.start()
     return thread

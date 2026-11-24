@@ -15,7 +15,11 @@ from flask import Blueprint, request, jsonify
 import config
 from core import license_check as license_check_mod
 from core.backend_whitelist import ensure_backend_ips_whitelisted
-from core.license_check import current_license_info, license_gate_response
+from core.license_check import (
+    current_license_info,
+    license_gate_response,
+    site_license_gate_response,
+)
 from core.redis_client import RedisClient
 from utils.auth import token_required, extract_token, get_token, token_matches
 from utils.validators import validate_url
@@ -2153,6 +2157,10 @@ def l7_update_site():
     except (TypeError, ValueError):
         return jsonify({"status": "error", "message": "Invalid 'site_id' (must be integer)."}), 400
 
+    site_gate = site_license_gate_response(site_id)
+    if site_gate is not None:
+        return site_gate
+
     domain = str(_pick_field(data, "domain", default="") or "").strip()
     if not domain:
         return jsonify({"status": "error", "message": "Missing 'domain'."}), 400
@@ -2443,6 +2451,10 @@ def l7_update_domain():
         site_id = int(site_id)
     except (TypeError, ValueError):
         return jsonify({"status": "error", "message": "Invalid 'site_id' (must be integer)."}), 400
+
+    site_gate = site_license_gate_response(site_id)
+    if site_gate is not None:
+        return site_gate
 
     old_domain = str(_pick_field(data, "old_domain", "oldDomain", default="") or "").strip()
     if not old_domain:

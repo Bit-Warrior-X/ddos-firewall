@@ -1527,7 +1527,26 @@ static void * license_check_worker(void * arg)
                 sleep(5);
                 continue;
             } else if (ret == -2) {
-                /* Order freeze: keep protecting with last config, lock mutations. */
+                /* Panel past_due: period_end .. period_end+14d still allowed. */
+                license_info_t info;
+                memset(&info, 0, sizeof(info));
+                get_license_info(&info);
+                if (info.days_overdue > 0 &&
+                    info.days_overdue <= LICENSE_PAST_DUE_GRACE_DAYS) {
+                    if (license_config_locked) {
+                        LOG_I("License past_due (%lldd): unlocking L4 config\n",
+                              info.days_overdue);
+                    }
+                    license_config_locked = 0;
+                    {
+                        const char * message = "command:report_license\ndata:past_due\n";
+                        send_message_to_api_parser(message);
+                    }
+                    transient_failures = 0;
+                    sleep(LICENSE_CHECK_INTERVAL);
+                    continue;
+                }
+                /* Freeze after grace: keep protecting with last config. */
                 if (!license_config_locked) {
                     const char * message = "command:report_license\ndata:expired\n";
                     send_message_to_api_parser(message);
@@ -1706,9 +1725,19 @@ int main(int argc, char **argv) {
     {
         int boot_lic = get_license_status();
         if (boot_lic == -2) {
-            /* Expired freeze: start with last config, reject mutations. */
-            license_config_locked = 1;
-            LOG_W("Starting with expired license; L4 config updates locked\n");
+            license_info_t info;
+            memset(&info, 0, sizeof(info));
+            get_license_info(&info);
+            if (info.days_overdue > 0 &&
+                info.days_overdue <= LICENSE_PAST_DUE_GRACE_DAYS) {
+                license_config_locked = 0;
+                LOG_W("Starting with past_due license (%lldd overdue)\n",
+                      info.days_overdue);
+            } else {
+                /* Freeze after grace: start with last config, reject mutations. */
+                license_config_locked = 1;
+                LOG_W("Starting with expired license; L4 config updates locked\n");
+            }
         } else if (boot_lic < 0) {
             return 1;
         }

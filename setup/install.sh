@@ -14,8 +14,10 @@ Installs angelos, sparta, and athens from a pack.sh tarball.
 With no argument, uses the newest tarball in setup/dist/.
 
 Existing firewall.config, firewall database, angelos config.py, Athens
-certificates, and /usr/local/share/dorian/license are kept. dev in
-firewall.config is set to this machine's main NIC.
+certificates, GeoIP MMDB under athens/nginx/lua/geoip2,
+/usr/local/share/dorian/license (token/machine_id), and
+/usr/local/share/dorian/licenses (dorian.v2 .dlic + bridge.lic) are kept.
+dev in firewall.config is set to this machine's main NIC.
 EOF
 }
 
@@ -76,11 +78,37 @@ fi
 if [[ -d "${DORIAN_DIR}/athens/nginx/cert" ]]; then
   cp -a "${DORIAN_DIR}/athens/nginx/cert" "${STASH}/cert"
 fi
+# GeoIP MMDB is not in the payload; keep it across upgrades (often ~1GB+).
+if [[ -d "${DORIAN_DIR}/athens/nginx/lua/geoip2" ]]; then
+  cp -a "${DORIAN_DIR}/athens/nginx/lua/geoip2" "${STASH}/geoip2"
+fi
 
 echo "Stopping services"
 systemctl stop angelos.service athens.service sparta.service >/dev/null 2>&1 || true
 
 mkdir -p "${DORIAN_DIR}"
+# Runtime secrets under license/; entitlements under licenses/ (dorian.v2 + bridge).
+mkdir -p "${DORIAN_DIR}/license" \
+  "${DORIAN_DIR}/licenses/components" \
+  "${DORIAN_DIR}/licenses/sites"
+chmod 700 "${DORIAN_DIR}/licenses" "${DORIAN_DIR}/licenses/components" "${DORIAN_DIR}/licenses/sites" 2>/dev/null || true
+# Migrate classic license/license.lic → licenses/bridge.lic + symlink for LICENSE_PATH.
+if [[ -f "${DORIAN_DIR}/license/license.lic" && ! -L "${DORIAN_DIR}/license/license.lic" ]]; then
+  if [[ ! -f "${DORIAN_DIR}/licenses/bridge.lic" ]]; then
+    cp -a "${DORIAN_DIR}/license/license.lic" "${DORIAN_DIR}/licenses/bridge.lic"
+    chmod 600 "${DORIAN_DIR}/licenses/bridge.lic" 2>/dev/null || true
+  fi
+  rm -f "${DORIAN_DIR}/license/license.lic"
+fi
+if [[ -f "${DORIAN_DIR}/licenses/bridge.lic" ]]; then
+  ln -sfn ../licenses/bridge.lic "${DORIAN_DIR}/license/license.lic"
+fi
+# Drop legacy cleartext JSON component licenses if sealed/signed tree is present.
+if [[ -f "${DORIAN_DIR}/licenses/edge.dlic" || -f "${DORIAN_DIR}/licenses/bridge.lic" ]]; then
+  rm -f "${DORIAN_DIR}/licenses/node.lic" \
+    "${DORIAN_DIR}/licenses/sparta.lic" \
+    "${DORIAN_DIR}/licenses/athens.lic"
+fi
 # /access_logs must keep 7 days across upgrades; move (not copy) since it can be large.
 ACCESS_LOG_DIR="${DORIAN_DIR}/athens/nginx/logs/access"
 ACCESS_LOG_KEEP="${DORIAN_DIR}/.athens-access-logs"
@@ -113,6 +141,26 @@ if [[ -d "${STASH}/cert" ]]; then
   mkdir -p "${DORIAN_DIR}/athens/nginx"
   rm -rf "${DORIAN_DIR}/athens/nginx/cert"
   cp -a "${STASH}/cert" "${DORIAN_DIR}/athens/nginx/cert"
+fi
+GEOIP_DST="${DORIAN_DIR}/athens/nginx/lua/geoip2"
+GEOIP_SRC_OPENRESTY="/usr/local/openresty/nginx/lua/geoip2/dbip-full-2026-02.mmdb"
+if [[ -d "${STASH}/geoip2" ]]; then
+  mkdir -p "${DORIAN_DIR}/athens/nginx/lua"
+  rm -rf "${GEOIP_DST}"
+  cp -a "${STASH}/geoip2" "${GEOIP_DST}"
+fi
+# Seed from OpenResty tree when Athens has no MMDB yet (first install / wiped path).
+if [[ ! -f "${GEOIP_DST}/dbip-full-2026-02.mmdb" && -f "${GEOIP_SRC_OPENRESTY}" ]]; then
+  mkdir -p "${GEOIP_DST}"
+  cp -a "${GEOIP_SRC_OPENRESTY}" "${GEOIP_DST}/dbip-full-2026-02.mmdb"
+  echo "GeoIP: copied ${GEOIP_SRC_OPENRESTY} -> ${GEOIP_DST}/"
+fi
+
+if [[ -f "${STAGE}/VERSION" ]]; then
+  cp -f "${STAGE}/VERSION" "${DORIAN_DIR}/VERSION"
+fi
+if [[ -f "${STAGE}/BUILD_INFO" ]]; then
+  cp -f "${STAGE}/BUILD_INFO" "${DORIAN_DIR}/BUILD_INFO"
 fi
 
 if [[ -x "${DORIAN_DIR}/sparta/bin/set-firewall-dev.sh" ]]; then

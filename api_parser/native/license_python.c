@@ -19,11 +19,12 @@ static PyObject* py_get_license_info(PyObject* self, PyObject* args)
     int ret = get_license_info(&info);
 
     return Py_BuildValue(
-        "{s:i,s:i,s:s,s:L}",
+        "{s:i,s:i,s:s,s:L,s:L}",
         "status", ret,
         "feature", info.feature,
         "license_type", info.license_type,
-        "days_left", info.days_left
+        "days_left", info.days_left,
+        "days_overdue", info.days_overdue
     );
 }
 

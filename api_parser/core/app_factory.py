@@ -6,6 +6,7 @@ from routes.l4_routes import l4_bp
 from routes.l7_routes import l7_bp
 from routes.common_routes import common_bp
 from routes.internal_routes import internal_bp
+from routes.license_routes import license_bp
 from core.fifo_worker import start_fifo_listener
 from core.initializer import sync_l4_lists_and_start_firewall
 from core.listening_ports import sync_from_redis_on_startup
@@ -44,6 +45,7 @@ def create_app() -> Flask:
     app.register_blueprint(l7_bp)
     app.register_blueprint(common_bp)
     app.register_blueprint(internal_bp)
+    app.register_blueprint(license_bp)
 
     return app
 
@@ -74,7 +76,7 @@ def initialize_app(start_workers: bool = None):
         print(
             f"[INIT] License status={info.status} state={info.state} "
             f"type={info.license_type!r} l4={info.allows_l4} l7={info.allows_l7} "
-            f"config_locked={info.config_locked}",
+            f"config_locked={info.config_locked} overdue={info.days_overdue}",
             flush=True,
         )
     except Exception as exc:

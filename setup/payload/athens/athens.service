@@ -10,6 +10,7 @@ Group=root
 WorkingDirectory=/usr/local/share/dorian/athens/nginx
 
 Environment="LICENSE_PATH=/usr/local/share/dorian/license/license.lic"
+# Dual-run fallback until DORIAN_LICENSE_KEY_MODE=embedded cutover.
 Environment="PUBKEY_PATH=/usr/local/share/dorian/license/server_public_key.pem"
 Environment="DORIAN_LICENSE_KEY_MODE=dual"
 # Bundled luajit + hiredis (ngx_purge). Avoids depending on distro libhiredis0.14.
