@@ -40,8 +40,10 @@ echo "Staging files into ${PAYLOAD_DIR} ..."
 rm -rf "${PAYLOAD_DIR}"
 mkdir -p "${PAYLOAD_DIR}"
 
-# Essential runtime files
+# Essential runtime files (plain .py, not Cython-compiled)
 cp "${SCRIPT_DIR}/app.py" "${PAYLOAD_DIR}/"
+cp "${SCRIPT_DIR}/stamped_log.py" "${PAYLOAD_DIR}/"
+cp "${SCRIPT_DIR}/gunicorn_conf.py" "${PAYLOAD_DIR}/"
 if [[ -f "${SCRIPT_DIR}/config.py" ]]; then
   cp "${SCRIPT_DIR}/config.py" "${PAYLOAD_DIR}/"
 elif [[ -f "${SCRIPT_DIR}/config.example.py" ]]; then

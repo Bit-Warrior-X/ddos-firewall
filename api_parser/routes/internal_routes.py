@@ -3,7 +3,7 @@
 from flask import Blueprint, jsonify, request
 
 from core.l7_escalate import escalate_ips
-from core.shield_report_sync import enqueue_from_internal
+from core.shield_report_sync import enqueue_from_internal, enqueue_many_from_internal
 
 internal_bp = Blueprint("internal", __name__, url_prefix="/internal")
 
@@ -36,15 +36,35 @@ def l7_escalate():
 
 @internal_bp.route("/shield_report", methods=["POST"])
 def shield_report():
-    """Queue a Proxy Shield panel report from Athens.
+    """Queue Proxy Shield panel report(s) from Athens.
 
     Body JSON: { "kind": "decision"|"sharing"|"mac_scan", "payload": { ... } }
+    or a JSON array of such objects (queued in one Redis round trip).
     Angelos flushes to /report_shield_decision, /report_sharing_event, /report_mac_scan.
     """
     if not request.is_json:
         return jsonify({"status": "error", "message": "Request must be application/json"}), 400
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if isinstance(data, list):
+        items = []
+        for idx, ev in enumerate(data):
+            if not isinstance(ev, dict):
+                return jsonify({"status": "error", "message": f"event {idx} must be object"}), 400
+            kind = str(ev.get("kind") or "").strip()
+            payload = ev.get("payload")
+            if not kind:
+                return jsonify({"status": "error", "message": f"Missing kind (event {idx})"}), 400
+            if not isinstance(payload, dict):
+                return jsonify({"status": "error", "message": f"payload must be object (event {idx})"}), 400
+            items.append((kind, payload))
+        if items and enqueue_many_from_internal(items) != len(items):
+            return jsonify({"status": "error", "message": "Failed to enqueue"}), 500
+        return jsonify({"status": "success", "queued": len(items)}), 200
+
+    data = data or {}
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "Body must be an object or array"}), 400
     kind = str(data.get("kind") or "").strip()
     payload = data.get("payload")
     if not kind:

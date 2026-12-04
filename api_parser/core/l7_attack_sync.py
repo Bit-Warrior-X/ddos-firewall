@@ -119,9 +119,20 @@ def init_db() -> None:
             conn.close()
 
 
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    """Per-thread keep-alive session to Athens (sync loop + API handlers)."""
+    session = getattr(_tls, "session", None)
+    if session is None:
+        session = _tls.session = requests.Session()
+    return session
+
+
 def _athens_get(params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
     try:
-        resp = requests.get(f"{ATHENS_BASE}/l7_attack", params=params or {}, timeout=REQUEST_TIMEOUT)
+        resp = _session().get(f"{ATHENS_BASE}/l7_attack", params=params or {}, timeout=REQUEST_TIMEOUT)
         if resp.status_code == 404:
             return False, "not_found"
         resp.raise_for_status()
@@ -224,12 +235,13 @@ def _sparta_block_stats(ips: List[str]) -> Dict[str, Dict[str, int]]:
         try:
             sock.connect(SPARTA_SOCK)
             sock.sendall(payload)
-            data = b""
+            chunks = []
             while True:
                 part = sock.recv(65536)
                 if not part:
                     break
-                data += part
+                chunks.append(part)
+            data = b"".join(chunks)
         finally:
             sock.close()
         lines = data.decode(errors="replace").splitlines()
@@ -381,8 +393,43 @@ def _schedule_retry(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
     )
 
 
+def _report_due(row: Optional[sqlite3.Row], now: int) -> bool:
+    """Whether _handle_active will send attack_start/attack_update this poll."""
+    if row is None:
+        return True
+    if not row["start_reported"]:
+        return now >= row["next_retry_at"]
+    return now - row["last_update_at"] >= UPDATE_INTERVAL
+
+
+def _carry_xdp(snap: Dict[str, Any], row: Optional[sqlite3.Row]) -> None:
+    """Keep the last XDP enrichment in the stored snapshot between reports."""
+    if row is None:
+        return
+    try:
+        prev = json.loads(row["snapshot"] or "{}")
+    except (TypeError, ValueError):
+        return
+    if not isinstance(prev, dict):
+        return
+    for key in ("xdp", "filtered"):
+        if key in prev and key not in snap:
+            snap[key] = prev[key]
+    prev_esc, esc = prev.get("escalations"), snap.get("escalations")
+    if isinstance(prev_esc, dict) and "xdp" in prev_esc and isinstance(esc, dict) \
+            and "xdp" not in esc:
+        esc["xdp"] = prev_esc["xdp"]
+
+
 def _handle_active(conn: sqlite3.Connection, snap: Dict[str, Any]) -> None:
-    _enrich_xdp(snap)
+    # XDP enrichment costs an Athens request and a Sparta socket round trip;
+    # only the reported snapshot needs it (polls run every POLL_INTERVAL,
+    # reports every UPDATE_INTERVAL).
+    prev = _get_row(conn, str(snap["id"]))
+    if _report_due(prev, int(time.time())):
+        _enrich_xdp(snap)
+    else:
+        _carry_xdp(snap, prev)
     _upsert(conn, snap)
     row = _get_row(conn, str(snap["id"]))
     now = int(time.time())

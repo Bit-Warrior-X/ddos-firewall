@@ -13,16 +13,20 @@ Environment="LICENSE_PATH=/usr/local/share/dorian/license/license.lic"
 Environment="PUBKEY_PATH=/usr/local/share/dorian/license/server_public_key.pem"
 Environment="DORIAN_LICENSE_KEY_MODE=dual"
 
-# stdout/stderr go here (app.py); outside the install tree so reinstalls keep
+# stdout/stderr go here (stamped_log.py, via gunicorn_conf.py or app.py);
+# outside the install tree so reinstalls keep
 # it, rotated by core/log_retention.py.
 Environment="ANGELOS_LOG_FILE=/usr/local/share/dorian/logs/angelos/angelos.log"
 
-ExecStart= /usr/local/share/dorian/angelos/venv/bin/python app.py
+# One gthread worker (see gunicorn_conf.py): background threads must run once.
+# Fallback without gunicorn: ExecStart=/usr/local/share/dorian/angelos/venv/bin/python app.py
+ExecStart=/usr/local/share/dorian/angelos/venv/bin/python -m gunicorn --config gunicorn_conf.py app:app
 
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=20
-KillSignal=SIGINT
+# SIGTERM = gunicorn graceful stop (finish in-flight requests, graceful_timeout=10s).
+KillSignal=SIGTERM
 Type=simple
 
 [Install]

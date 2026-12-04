@@ -179,8 +179,14 @@ def _spool_writer() -> None:
             except Empty:
                 break
         payloads = []
+        bulk = 0
         for cmd in cmds:
-            print(f"[API_PARSER] Processing command: {cmd}")
+            # report_block_ip arrives at thousands/s during an attack; a
+            # flushed log line per command throttles this single writer.
+            if isinstance(cmd, dict) and cmd.get("command") == "report_block_ip":
+                bulk += 1
+            else:
+                print(f"[API_PARSER] Processing command: {cmd}")
             try:
                 payload = build_report(cmd)
             except Exception as e:
@@ -188,6 +194,8 @@ def _spool_writer() -> None:
                 continue
             if payload is not None:
                 payloads.append(payload)
+        if bulk:
+            print(f"[API_PARSER] Processing {bulk} report_block_ip command(s)")
         if payloads:
             _store(payloads)
 

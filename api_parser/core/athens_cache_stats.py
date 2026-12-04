@@ -2,6 +2,7 @@
 """Fetch L7 cache stats from Athens internal API (:9000)."""
 from __future__ import annotations
 
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -13,10 +14,21 @@ REQUEST_TIMEOUT = float(getattr(config, "ATHENS_STATS_TIMEOUT", 5))
 TOP_MISS_URLS_LIMIT = int(getattr(config, "CACHE_HIT_TOP_MISS_URLS", 50))
 
 
+_tls = threading.local()
+
+
+def _session() -> requests.Session:
+    """Per-thread keep-alive session (cache-hit and metrics sync threads)."""
+    session = getattr(_tls, "session", None)
+    if session is None:
+        session = _tls.session = requests.Session()
+    return session
+
+
 def _get_json(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
     url = f"{ATHENS_STATS_BASE}{path}"
     try:
-        resp = requests.get(url, params=params or {}, timeout=REQUEST_TIMEOUT)
+        resp = _session().get(url, params=params or {}, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         return True, resp.json()
     except (requests.exceptions.RequestException, ValueError) as exc:

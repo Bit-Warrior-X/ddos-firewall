@@ -7,17 +7,24 @@ from datetime import datetime
 from typing import Any, List, Dict, Optional
 import config
 
+# One process-wide connection pool. Building redis.Redis(unix_socket_path=...)
+# per call created a fresh pool (and a new socket connect) on every call site.
+# redis-py pools are thread-safe and reset themselves after fork().
+_POOL = redis.ConnectionPool(
+    connection_class=redis.UnixDomainSocketConnection,
+    path=config.REDIS_SOCK,
+    db=config.REDIS_DB,
+    decode_responses=True,
+)
+
+
 class RedisClient:
     """Manages Redis operations for ACL rules."""
-    
+
     @staticmethod
     def get_client():
-        """Get Redis client instance."""
-        return redis.Redis(
-            unix_socket_path=config.REDIS_SOCK,
-            db=config.REDIS_DB,
-            decode_responses=True
-        )
+        """Get a Redis client backed by the shared connection pool."""
+        return redis.Redis(connection_pool=_POOL)
     
     @staticmethod
     def store_acl_rules(rules_data: List[Dict]) -> tuple:
@@ -69,10 +76,11 @@ class RedisClient:
             ids = rcli.smembers(config.RULE_IDS_KEY) or set()
             
             results = []
-            for sid in sorted(ids, key=lambda x: int(x) if str(x).isdigit() else x):
-                key = f"acl_rule:{sid}"
+            ordered = sorted(ids, key=lambda x: int(x) if str(x).isdigit() else x)
+            values = RedisClient._mget_values(
+                rcli, [f"acl_rule:{sid}" for sid in ordered])
+            for val in values:
                 try:
-                    val = rcli.get(key)
                     if val:
                         obj = json.loads(val)
                         results.append(obj)
@@ -431,10 +439,11 @@ class RedisClient:
             cursor: str = "0"
             pattern = f"{RedisClient.UPSTREAMSERVERS_KEY}:*"
             while True:
-                cursor, keys = rcli.scan(cursor=cursor, match=pattern, count=100)
-                for key in keys or []:
+                cursor, keys = rcli.scan(cursor=cursor, match=pattern,
+                                         count=RedisClient.SCAN_COUNT)
+                keys = keys or []
+                for val in RedisClient._mget_values(rcli, keys):
                     try:
-                        val = rcli.get(key)
                         if not val:
                             continue
                         parsed = json.loads(val)
@@ -710,12 +719,10 @@ class RedisClient:
             domains = []
             cursor = "0"
             while True:
-                cursor, keys = rcli.scan(cursor=cursor, match="domain:*", count=100)
-                for key in keys or []:
-                    try:
-                        val = rcli.get(key)
-                    except Exception:
-                        continue
+                cursor, keys = rcli.scan(cursor=cursor, match="domain:*",
+                                         count=RedisClient.SCAN_COUNT)
+                keys = keys or []
+                for key, val in zip(keys, RedisClient._mget_values(rcli, keys)):
                     if val is None or str(val).strip() != site_id_str:
                         continue
                     domain = key.split(":", 1)[-1] if isinstance(key, str) else ""
@@ -761,13 +768,11 @@ class RedisClient:
             # Drop leftover domain mappings for this site (stale hostnames).
             cursor = "0"
             while True:
-                cursor, keys = rcli.scan(cursor=cursor, match="domain:*", count=100)
-                for key in keys or []:
+                cursor, keys = rcli.scan(cursor=cursor, match="domain:*",
+                                         count=RedisClient.SCAN_COUNT)
+                keys = keys or []
+                for key, val in zip(keys, RedisClient._mget_values(rcli, keys)):
                     if key == new_key or key in removed:
-                        continue
-                    try:
-                        val = rcli.get(key)
-                    except Exception:
                         continue
                     if val is None:
                         continue
@@ -1067,23 +1072,45 @@ class RedisClient:
             return False, str(e)
 
     @staticmethod
+    def _shield_report_queue_max() -> int:
+        try:
+            cap = int(getattr(config, "SHIELD_REPORT_QUEUE_MAX", 100000) or 100000)
+        except (TypeError, ValueError):
+            cap = 100000
+        return max(1, cap)
+
+    @staticmethod
     def enqueue_shield_report(kind: str, payload: Dict) -> bool:
         """Push a panel report job onto shield:report_queue (RPUSH)."""
+        return RedisClient.enqueue_shield_reports([(kind, payload)]) == 1
+
+    @staticmethod
+    def enqueue_shield_reports(items: List[tuple]) -> int:
+        """RPUSH (kind, payload) jobs in one round trip; returns how many queued.
+
+        The queue is capped at SHIELD_REPORT_QUEUE_MAX (newest kept) so a panel
+        outage cannot grow it without bound.
+        """
         try:
-            if not isinstance(payload, dict):
-                return False
-            item = {
-                "kind": str(kind or ""),
-                "payload": payload,
-                "enqueued_at": int(time.time()),
-            }
-            RedisClient.get_client().rpush(
-                RedisClient.SHIELD_REPORT_QUEUE,
-                json.dumps(item, ensure_ascii=False, separators=(",", ":")),
-            )
-            return True
+            now = int(time.time())
+            encoded = []
+            for kind, payload in items:
+                if not isinstance(payload, dict):
+                    continue
+                encoded.append(json.dumps(
+                    {"kind": str(kind or ""), "payload": payload, "enqueued_at": now},
+                    ensure_ascii=False, separators=(",", ":"),
+                ))
+            if not encoded:
+                return 0
+            pipe = RedisClient.get_client().pipeline(transaction=False)
+            pipe.rpush(RedisClient.SHIELD_REPORT_QUEUE, *encoded)
+            pipe.ltrim(RedisClient.SHIELD_REPORT_QUEUE,
+                       -RedisClient._shield_report_queue_max(), -1)
+            pipe.execute()
+            return len(encoded)
         except Exception:
-            return False
+            return 0
 
     @staticmethod
     def store_shield_feeds_health(health: Dict) -> tuple:
@@ -1223,17 +1250,51 @@ class RedisClient:
         except Exception as e:
             return False, str(e)
 
+    # SCAN page size hint; larger pages mean fewer round trips over big keyspaces.
+    SCAN_COUNT = 1000
+
     @staticmethod
     def _scan_keys(rcli, pattern: str) -> list:
         found = []
         cursor = "0"
         while True:
-            cursor, keys = rcli.scan(cursor=cursor, match=pattern, count=100)
+            cursor, keys = rcli.scan(cursor=cursor, match=pattern,
+                                     count=RedisClient.SCAN_COUNT)
             if keys:
                 found.extend(keys)
             if cursor == 0 or cursor == "0":
                 break
         return found
+
+    @staticmethod
+    def _mget_values(rcli, keys: list, chunk: int = 1000) -> list:
+        """MGET keys in chunks; returns values aligned with keys.
+
+        A missing or non-string key yields None, which callers already treat
+        like a failed per-key GET (WRONGTYPE) or a missing key.
+        """
+        keys = list(keys)
+        values: list = []
+        for i in range(0, len(keys), chunk):
+            part = keys[i:i + chunk]
+            try:
+                got = rcli.mget(part)
+            except Exception:
+                got = None
+            if not isinstance(got, list) or len(got) != len(part):
+                got = [None] * len(part)
+            values.extend(got)
+        return values
+
+    @staticmethod
+    def _parse_json_value(val):
+        """json.loads a GET/MGET value; None if missing/empty/invalid."""
+        if val is None or val == "":
+            return None
+        try:
+            return json.loads(val)
+        except Exception:
+            return None
 
     @staticmethod
     def delete_site_config(site_id: int, domain: str = "") -> tuple:
@@ -1260,11 +1321,9 @@ class RedisClient:
             if domain:
                 keys_to_delete.add(f"domain:{domain}")
 
-            for key in RedisClient._scan_keys(rcli, "domain:*"):
-                try:
-                    val = rcli.get(key)
-                except Exception:
-                    continue
+            domain_keys = RedisClient._scan_keys(rcli, "domain:*")
+            for key, val in zip(domain_keys,
+                                RedisClient._mget_values(rcli, domain_keys)):
                 if val is not None and str(val).strip() == site_id_str:
                     keys_to_delete.add(key)
 
@@ -1320,17 +1379,39 @@ class RedisClient:
         entries: List[Dict] = []
         try:
             rcli = RedisClient.get_client()
-            for key in RedisClient._scan_keys(rcli, RedisClient.TEMPORARYBLACKLIST_PREFIX + "*"):
-                parsed = RedisClient._get_json_key(rcli, key)
-                if isinstance(parsed, dict):
-                    entry = dict(parsed)
-                    entry["_redis_key"] = key if isinstance(key, str) else str(key)
+            cursor = "0"
+            pattern = RedisClient.TEMPORARYBLACKLIST_PREFIX + "*"
+            while True:
+                cursor, keys = rcli.scan(cursor=cursor, match=pattern,
+                                         count=RedisClient.SCAN_COUNT)
+                keys = keys or []
+                if keys:
+                    # One round trip per SCAN page: GET + TTL for every key.
+                    pipe = rcli.pipeline(transaction=False)
+                    for key in keys:
+                        pipe.get(key)
+                        pipe.ttl(key)
                     try:
-                        ttl = rcli.ttl(key)
-                        entry["_ttl_remaining"] = int(ttl) if ttl is not None else -1
+                        replies = pipe.execute(raise_on_error=False)
                     except Exception:
-                        entry["_ttl_remaining"] = -1
-                    entries.append(entry)
+                        replies = [None] * (2 * len(keys))
+                    for i, key in enumerate(keys):
+                        val, ttl = replies[2 * i], replies[2 * i + 1]
+                        if isinstance(val, Exception):
+                            val = None
+                        parsed = RedisClient._parse_json_value(val)
+                        if isinstance(parsed, dict):
+                            entry = dict(parsed)
+                            entry["_redis_key"] = key if isinstance(key, str) else str(key)
+                            try:
+                                if isinstance(ttl, Exception):
+                                    raise ttl
+                                entry["_ttl_remaining"] = int(ttl) if ttl is not None else -1
+                            except Exception:
+                                entry["_ttl_remaining"] = -1
+                            entries.append(entry)
+                if cursor == 0 or cursor == "0":
+                    break
         except Exception:
             return entries
         return entries
@@ -1365,10 +1446,10 @@ class RedisClient:
             return sites[sid]
 
         # domain:{host} -> site_id
-        for key in RedisClient._scan_keys(rcli, "domain:*"):
+        domain_keys = RedisClient._scan_keys(rcli, "domain:*")
+        for key, val in zip(domain_keys, RedisClient._mget_values(rcli, domain_keys)):
             try:
                 host = key.split(":", 1)[1] if isinstance(key, str) and ":" in key else ""
-                val = rcli.get(key)
             except Exception:
                 continue
             if not host or val is None:
@@ -1381,25 +1462,24 @@ class RedisClient:
                 bucket["domains"].append(host)
 
         # site:{id}:domain primary hostname
+        site_keys = []
         for key in RedisClient._scan_keys(rcli, "site:*:domain"):
             parts = key.split(":") if isinstance(key, str) else []
-            if len(parts) != 3 or parts[0] != "site" or parts[2] != "domain":
-                continue
-            sid = parts[1]
-            try:
-                domain = rcli.get(key)
-            except Exception:
-                continue
+            if len(parts) == 3 and parts[0] == "site" and parts[2] == "domain":
+                site_keys.append(key)
+        for key, domain in zip(site_keys, RedisClient._mget_values(rcli, site_keys)):
+            sid = key.split(":")[1]
             if domain:
                 _site(sid)["domain"] = str(domain).strip()
 
         # waf:{site_id}:{rule_type}
-        for key in RedisClient._scan_keys(rcli, "waf:*"):
-            parts = key.split(":") if isinstance(key, str) else []
-            if len(parts) < 3:
-                continue
+        # Filter on key shape before fetching so unrelated values are not read.
+        waf_keys = [k for k in RedisClient._scan_keys(rcli, "waf:*")
+                    if isinstance(k, str) and len(k.split(":")) >= 3]
+        for key, val in zip(waf_keys, RedisClient._mget_values(rcli, waf_keys)):
+            parts = key.split(":")
             sid, rule_type = parts[1], parts[2]
-            parsed = RedisClient._get_json_key(rcli, key)
+            parsed = RedisClient._parse_json_value(val)
             if parsed is not None:
                 _site(sid)["waf"][rule_type] = parsed
 
@@ -1411,12 +1491,12 @@ class RedisClient:
             ("compress", "compress"),
             ("ssl", "ssl"),
         ):
-            for key in RedisClient._scan_keys(rcli, f"{prefix}:*"):
-                parts = key.split(":") if isinstance(key, str) else []
-                if len(parts) != 2:
-                    continue
-                sid = parts[1]
-                parsed = RedisClient._get_json_key(rcli, key)
+            prefix_keys = [k for k in RedisClient._scan_keys(rcli, f"{prefix}:*")
+                           if isinstance(k, str) and len(k.split(":")) == 2]
+            for key, val in zip(prefix_keys,
+                                RedisClient._mget_values(rcli, prefix_keys)):
+                sid = key.split(":")[1]
+                parsed = RedisClient._parse_json_value(val)
                 if parsed is None:
                     continue
                 if field == "ssl" and isinstance(parsed, dict) and not include_ssl_pems:

@@ -98,8 +98,19 @@ def read_token_file(path: Path) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
+_MACHINE_ID_CACHE = ""
+
+
 def local_machine_id() -> str:
-    """Best-effort machine_id from helper binary or empty."""
+    """Best-effort machine_id from helper binary or empty (cached once known)."""
+    global _MACHINE_ID_CACHE
+    if _MACHINE_ID_CACHE:
+        return _MACHINE_ID_CACHE
+    _MACHINE_ID_CACHE = _read_machine_id()
+    return _MACHINE_ID_CACHE
+
+
+def _read_machine_id() -> str:
     helper = Path(getattr(config, "BASE_LICENSE_DIR", "/usr/local/share/dorian/license")) / "machine_id"
     try:
         import subprocess

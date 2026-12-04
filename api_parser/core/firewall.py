@@ -44,6 +44,52 @@ def execute_cli_command(command_args: list) -> Dict[str, str]:
     except Exception as e:
         return {'status': 'error', 'message': f'Unexpected error: {str(e)}'}
 
+def execute_sparta_command(args: list, timeout: float = 30.0) -> Dict[str, str]:
+    """Send one command line to the Sparta control socket.
+
+    Same request/response as `sparta_cli <args...>` for socket-forwarded
+    commands (one line out, read until the daemon closes), parsed like
+    execute_cli_command, but without forking a sparta_cli process.
+    """
+    import socket
+    try:
+        import config
+        sock_path = getattr(config, "SPARTA_CONTROL_SOCK", "/tmp/ebpf_fw.sock")
+    except Exception:
+        sock_path = "/tmp/ebpf_fw.sock"
+    parts = [str(a) for a in args]
+    if not parts or any(("\n" in a or "\r" in a) for a in parts):
+        return {'status': 'error', 'message': 'Invalid command'}
+    line = " ".join(parts) + "\n"
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as e:
+        return {'status': 'error', 'message': f'Unexpected error: {e}'}
+    chunks = []
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sock_path)
+        except OSError:
+            # sparta_cli prints "failed\nFirewall is not running" here.
+            return {'status': 'error', 'message': 'Firewall is not running'}
+        sock.sendall(line.encode("utf-8"))
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    except socket.timeout:
+        return {'status': 'error', 'message': 'Command timed out'}
+    except OSError as e:
+        return {'status': 'error', 'message': f'Unexpected error: {e}'}
+    finally:
+        sock.close()
+    output = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not output:
+        return {'status': 'success', 'message': ''}
+    return parse_cli_output(output)
+
 ATTACH_MODES = ('native', 'generic', 'skb', 'drv', 'hw', 'offload', 'auto')
 
 

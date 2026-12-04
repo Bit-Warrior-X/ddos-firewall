@@ -2,18 +2,26 @@
 """Authentication utilities."""
 import hashlib
 import hmac
+import os
 import time
 from functools import wraps
 from flask import request, jsonify
 import config
 
+_token_cache = {"key": None, "token": ""}
+
+
 def get_token() -> str:
-    """Read API token from TOKEN_FILE."""
+    """Read API token from TOKEN_FILE (cached until the file changes)."""
     try:
+        st = os.stat(config.TOKEN_FILE)
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if key == _token_cache["key"]:
+            return _token_cache["token"]
         with open(config.TOKEN_FILE, "r") as f:
             token = f.read().strip()
-            if token:
-                return token
+        _token_cache["key"], _token_cache["token"] = key, token
+        return token
     except Exception as e:
         print(f"[AUTH] Failed to read token file {config.TOKEN_FILE}: {e}")
     return ""

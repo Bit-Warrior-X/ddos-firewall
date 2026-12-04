@@ -59,13 +59,52 @@ def _note_skipped(payload: Dict[str, Any]) -> None:
         _last_skip_log = now
 
 
-def _flush_once(batch_max: int) -> int:
+_lpop_count_supported = None  # Redis >= 6.2: LPOP key count
+
+
+def _supports_lpop_count(rcli) -> bool:
+    global _lpop_count_supported
+    if _lpop_count_supported is None:
+        try:
+            version = str(rcli.info("server").get("redis_version") or "0")
+            parts = [int(p) for p in version.split(".")[:2]]
+            _lpop_count_supported = tuple(parts) >= (6, 2)
+        except Exception:
+            return False
+    return _lpop_count_supported
+
+
+def _pop_batch(rcli, count: int) -> list:
+    """Atomically pop up to count items from the head of the queue."""
+    key = RedisClient.SHIELD_REPORT_QUEUE
+    if _supports_lpop_count(rcli):
+        return rcli.lpop(key, count) or []
+    # Redis < 6.2: LRANGE + LTRIM inside MULTI is the same atomic pop.
+    pipe = rcli.pipeline(transaction=True)
+    pipe.lrange(key, 0, count - 1)
+    pipe.ltrim(key, count, -1)
+    items, _ = pipe.execute()
+    return items or []
+
+
+def _requeue_front(rcli, raws: list) -> None:
+    """Put unsent items back at the head, keeping their original order."""
+    if not raws:
+        return
+    try:
+        rcli.lpush(RedisClient.SHIELD_REPORT_QUEUE, *reversed(raws))
+    except Exception:
+        pass
+
+
+def _flush_once(batch_max: int) -> tuple:
+    """Send one batch. Returns (sent, more): more=True when the batch came
+    back full and nothing failed, i.e. the caller should drain again now."""
     rcli = RedisClient.get_client()
+    batch_max = max(1, batch_max)
+    batch = _pop_batch(rcli, batch_max)
     sent = 0
-    for _ in range(max(1, batch_max)):
-        raw = rcli.lpop(RedisClient.SHIELD_REPORT_QUEUE)
-        if not raw:
-            break
+    for idx, raw in enumerate(batch):
         try:
             item = json.loads(raw)
         except Exception:
@@ -83,7 +122,12 @@ def _flush_once(batch_max: int) -> int:
         if kind in _DECISION_KINDS and not _decision_complete(payload):
             _note_skipped(payload)
             continue
-        ok, status = handler(payload)
+        try:
+            ok, status = handler(payload)
+        except Exception:
+            # As before, the item that raised is dropped; the rest go back.
+            _requeue_front(rcli, batch[idx + 1:])
+            raise
         if ok:
             sent += 1
             continue
@@ -93,13 +137,10 @@ def _flush_once(batch_max: int) -> int:
                 flush=True,
             )
             continue
-        try:
-            rcli.lpush(RedisClient.SHIELD_REPORT_QUEUE, raw)
-        except Exception:
-            pass
+        _requeue_front(rcli, batch[idx:])
         time.sleep(1.0)
-        break
-    return sent
+        return sent, False
+    return sent, len(batch) >= batch_max
 
 
 def _run_loop():
@@ -110,11 +151,13 @@ def _run_loop():
         flush=True,
     )
     while True:
+        more = False
         try:
-            _flush_once(batch_max)
+            _, more = _flush_once(batch_max)
         except Exception as exc:
             print(f"[SHIELD] report sync error: {exc}", flush=True)
-        time.sleep(max(0.5, interval))
+        if not more:
+            time.sleep(max(0.5, interval))
 
 
 def start_shield_report_sync() -> threading.Thread:
@@ -128,3 +171,8 @@ def start_shield_report_sync() -> threading.Thread:
 def enqueue_from_internal(kind: str, payload: Dict[str, Any]) -> bool:
     """Used by /internal/shield_report from Athens."""
     return RedisClient.enqueue_shield_report(kind, payload)
+
+
+def enqueue_many_from_internal(items) -> int:
+    """Batch form of enqueue_from_internal: items is [(kind, payload), ...]."""
+    return RedisClient.enqueue_shield_reports(items)

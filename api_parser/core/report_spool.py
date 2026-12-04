@@ -287,6 +287,9 @@ class ReportSpool:
                     conn.execute("DELETE FROM events WHERE id = ?", (old["id"],))
                     self._count -= 1
                     self._bytes -= int(old["size"])
+            # Make room for the whole batch at once; per-row eviction ran one
+            # SELECT ... LIMIT 500 per row whenever the spool was full.
+            self._evicted += self._evict_for(len(rows), sum(r[9] for r in rows))
             for row in rows:
                 size = row[9]
                 evictable = row[3] == 0

@@ -1918,7 +1918,7 @@ def l7_update_temporaryblacklist():
         (no full SCAN+GET of every existing value; see replace_temporaryblacklist).
       - Key: temporaryblacklist:<ip>:<blocked_at>[:<site_id>]
       - TTL: blocked_at + ttl - now_epoch(); already-expired rows skipped.
-      - Removed L4 (trigger_rule=l4ddos) entries → sparta_cli CLEAR_BLOCK_IP.
+      - Removed L4 (trigger_rule=l4ddos) entries → Sparta CLEAR_BLOCK_IP (control socket).
       - No publish (panel already owns this set).
     """
     data = request.get_json(silent=True) or {}
@@ -1948,10 +1948,12 @@ def l7_update_temporaryblacklist():
     # Clear Sparta L4 blocks for IPs dropped from the panel set.
     l4_ips = meta.get("l4_cleared_ips") or []
     if l4_ips:
-        from routes.l4_routes import execute_cli_command  # local import to avoid cycles
+        # Straight to the Sparta control socket: same protocol as sparta_cli,
+        # without forking one process per IP.
+        from core.firewall import execute_sparta_command
         for ip in l4_ips:
             try:
-                res = execute_cli_command(["sparta_cli", "CLEAR_BLOCK_IP", ip])
+                res = execute_sparta_command(["CLEAR_BLOCK_IP", ip], timeout=10.0)
                 print(
                     f"[L7] CLEAR_BLOCK_IP ip={ip} result={res.get('status')} "
                     f"msg={res.get('message')}"
@@ -2752,13 +2754,10 @@ def acl_rule_management_get():
     
     results = []
     try:
-        for sid in sorted(ids, key=lambda x: int(x) if str(x).isdigit() else x):
-            key = f"acl_rule:{sid}"
-            try:
-                val = rcli.get(key)
-            except Exception as e:
-                continue
-
+        ordered = sorted(ids, key=lambda x: int(x) if str(x).isdigit() else x)
+        values = RedisClient._mget_values(
+            rcli, [f"acl_rule:{sid}" for sid in ordered])
+        for sid, val in zip(ordered, values):
             if not val:
                 continue
 

@@ -19,7 +19,7 @@ import config
 from core import license_check as license_check_mod
 from core.api_client import APIClient
 from core.athens_cache_stats import _get_json, list_closed_timestamps
-from core.firewall import execute_cli_command
+from core.firewall import execute_sparta_command
 from core.license_check import get_license_info
 from utils.auth import get_token
 
@@ -125,7 +125,7 @@ def _parse_sparta_cli(result: Dict[str, str]) -> Tuple[bool, str]:
 
 
 def _sparta_timestamps() -> Tuple[bool, Any]:
-    parsed = execute_cli_command(["sparta_cli", "TRAFFIC_TIMESTAMPS"])
+    parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS"])
     ok, msg = _parse_sparta_cli(parsed)
     if not ok:
         return False, msg
@@ -139,7 +139,7 @@ def _sparta_timestamps() -> Tuple[bool, Any]:
 
 
 def _sparta_stats_raw(timestamp: int) -> Tuple[bool, Any]:
-    parsed = execute_cli_command(["sparta_cli", "TRAFFIC_STATS", str(timestamp)])
+    parsed = execute_sparta_command(["TRAFFIC_STATS", str(timestamp)])
     ok, msg = _parse_sparta_cli(parsed)
     if not ok:
         return False, msg
