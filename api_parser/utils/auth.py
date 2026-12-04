@@ -1,6 +1,8 @@
 # utils/auth.py
 """Authentication utilities."""
+import hashlib
 import hmac
+import time
 from functools import wraps
 from flask import request, jsonify
 import config
@@ -42,3 +44,46 @@ def extract_token(req) -> str:
     if auth.lower().startswith("bearer "):
         return auth.split(None, 1)[1].strip()
     return req.args.get("token", "")
+
+
+SIGNATURE_MAX_SKEW = 300
+
+
+def signature_ok(req) -> bool:
+    """Verify panel request signing (keyed with the agent token).
+
+    X-Dorian-Timestamp: <unix seconds>
+    X-Dorian-Signature: v1=<hex hmac_sha256(token, METHOD\\npath\\nts\\nsha256_hex(body))>
+    `path` is the request path; the path with query string is also accepted.
+    """
+    ts = req.headers.get("X-Dorian-Timestamp", "").strip()
+    sig = req.headers.get("X-Dorian-Signature", "").strip()
+    key = get_token()
+    if not ts or not sig.startswith("v1=") or not key:
+        return False
+    try:
+        if abs(time.time() - int(ts)) > SIGNATURE_MAX_SKEW:
+            return False
+    except ValueError:
+        return False
+    given = sig[3:].strip().lower()
+    body_hash = hashlib.sha256(req.get_data(cache=True) or b"").hexdigest()
+    paths = [req.path]
+    if req.query_string:
+        paths.append(req.full_path)
+    for path in paths:
+        msg = f"{req.method.upper()}\n{path}\n{ts}\n{body_hash}".encode()
+        expected = hmac.new(key.encode(), msg, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, given):
+            return True
+    return False
+
+
+def panel_auth_required(f):
+    """Signed panel request (X-Dorian-Signature), or the agent token as Bearer / ?token=."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not (signature_ok(request) or token_matches(extract_token(request))):
+            return jsonify({"status": "error", "message": "Invalid signature or token"}), 403
+        return f(*args, **kwargs)
+    return decorated_function

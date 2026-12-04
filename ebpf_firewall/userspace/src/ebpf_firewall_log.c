@@ -21,7 +21,7 @@ static long long block_ttl_sec(void)
 }
 
 static pthread_mutex_t main_log_mu = PTHREAD_MUTEX_INITIALIZER;
-static char main_log_dir[512] = "/usr/local/share/dorian/sparta/logs";
+static char main_log_dir[512] = "/usr/local/share/dorian/logs/sparta";
 static char main_log_prefix[64] = "sparta";
 static char main_log_hour_key[20]; /* YYYYMMDD-HH of open file */
 static char main_log_curpath[768];
@@ -29,7 +29,7 @@ static int main_log_disabled;
 
 static pthread_mutex_t attack_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *attack_log_file;
-static char attack_log_dir[512] = "/usr/local/share/dorian/sparta/logs/attacks";
+static char attack_log_dir[512] = "/usr/local/share/dorian/logs/sparta/attacks";
 static char attack_log_curpath[768];
 static __u64 attack_log_req_id;
 static time_t attack_log_started;
@@ -82,7 +82,7 @@ static int mkdir_p(const char *path)
 
 /*
  * Configure main log destination.
- *   /usr/local/share/dorian/sparta/logs → hourly files under that directory
+ *   /usr/local/share/dorian/logs/sparta → hourly files under that directory
  *   .../logs/foo.log                    → hourly files in .../logs (prefix=foo)
  *   off / none / -                      → disable file logging
  */
@@ -131,7 +131,7 @@ void set_main_log_path(const char *path)
                 snprintf(main_log_prefix, sizeof(main_log_prefix), "sparta");
         } else {
             snprintf(main_log_dir, sizeof(main_log_dir),
-                     "/usr/local/share/dorian/sparta/logs");
+                     "/usr/local/share/dorian/logs/sparta");
             snprintf(main_log_prefix, sizeof(main_log_prefix), "sparta");
         }
     } else {
@@ -430,7 +430,7 @@ void func_print(int id, const char* fmt, ...)
     vprintf(output_fmt, args);
     va_end(args);
 
-    // Hourly file under sparta/logs (plain text, no ANSI)
+    // Hourly file under logs/sparta (plain text, no ANSI)
     ensure_main_log();
     pthread_mutex_lock(&main_log_mu);
     if (log_file) {
@@ -677,6 +677,25 @@ static void append_alert_extra(char *temp, size_t temp_size, const struct alert_
         snprintf(temp + n, temp_size - n, "\n");
 }
 
+/* Report `time:` for Angelos/panel: local time with its UTC offset
+ * (2026-11-30T13:02:03+01:00) so a delayed delivery is still placed correctly.
+ * Falls back to unix seconds, which the panel also accepts. */
+static void format_event_time(char *buf, size_t len, time_t t)
+{
+    struct tm tm_info;
+    char off[8];
+    size_t n;
+
+    if (!localtime_r(&t, &tm_info) ||
+        strftime(buf, len, "%Y-%m-%dT%H:%M:%S", &tm_info) == 0 ||
+        strftime(off, sizeof(off), "%z", &tm_info) != 5) {
+        snprintf(buf, len, "%lld", (long long)t);
+        return;
+    }
+    n = strlen(buf);
+    snprintf(buf + n, len - n, "%.3s:%.2s", off, off + 3);
+}
+
 const char *alert_class_for_reason(int reason)
 {
     switch (reason) {
@@ -764,16 +783,8 @@ void build_block_ip_message_ex(int reason, __u32 srcip, __u64 req_id,
     char temp[2048];
     temp[0] = '\0';
 
-    time_t rawtime;
-    struct tm tm_info;
     char time_buf[32];
-
-    time(&rawtime);
-    localtime_r(&rawtime, &tm_info);
-
-    if (strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_info) == 0) {
-        strcpy(time_buf, "0000-00-00 00:00:00");
-    }
+    format_event_time(time_buf, sizeof(time_buf), time(NULL));
 
 #if 0
     if (reason == EVENT_IP_BLOCK_END) {
@@ -1106,14 +1117,9 @@ void build_attack_episode_message(int is_start, __u64 req_id,
                                   const struct alert_extra *extra)
 {
     char time_buf[32];
-    time_t rawtime;
-    struct tm tm_info;
     char temp[2048];
 
-    time(&rawtime);
-    localtime_r(&rawtime, &tm_info);
-    if (strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_info) == 0)
-        strcpy(time_buf, "0000-00-00 00:00:00");
+    format_event_time(time_buf, sizeof(time_buf), time(NULL));
 
     snprintf(temp, sizeof(temp),
              "command:report_attack\ndata:%s\nreq_id:%llu\ntime:%s\n",

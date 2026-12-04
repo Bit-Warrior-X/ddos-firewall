@@ -77,6 +77,27 @@ PANEL_TLS_VERIFY = (
 # L4-related APIs
 REPORT_XDP_API_URL = f"{API_BASE_URL}/report_xdp"
 
+# Durable outbound spool for report_xdp / report_l7_attack (core/report_spool.py).
+# Outside angelos/ so reinstalls (install.sh, build.sh) do not wipe it.
+REPORT_SPOOL_DB = "/usr/local/share/dorian/spool/angelos/reports.db"
+REPORT_SPOOL_MAX_EVENTS = 50000
+REPORT_SPOOL_MAX_BYTES = 50 * 1024 * 1024
+REPORT_SPOOL_EXPIRE_DAYS = 7
+# Events per /report_xdp POST (JSON array); 1 disables batching.
+REPORT_SPOOL_BATCH_MAX = 100
+
+# Edge logs live in /usr/local/share/dorian/logs/{angelos,athens,sparta}, outside
+# the install tree; retention / rotation in core/log_retention.py.
+ATTACK_ARCHIVE_RETENTION_DAYS = 30
+ATTACK_ARCHIVE_MAX_BYTES = 1024 ** 3
+SPARTA_LOG_RETENTION_DAYS = 14
+ROTATED_LOG_FILES = (
+    "/usr/local/share/dorian/logs/angelos/angelos.log",
+    "/usr/local/share/dorian/logs/athens/athens_error.log",
+)
+ROTATE_MAX_BYTES = 50 * 1024 * 1024
+ROTATED_LOG_RETENTION_DAYS = 14
+
 # Block/white list sync APIs used by both startup and firewall_main route.
 # Backend endpoints: /api/get_blocklist_ips and /api/get_whitelist_ips
 BLOCKLIST_API_URL = f"{API_BASE_URL}/get_blocklist_ips"
@@ -121,6 +142,24 @@ L7_ATTACK_RETENTION_DAYS = 180
 L7_ATTACK_DATA_DIR = "/usr/local/share/dorian/athens/attacks"
 L7_ATTACK_DB = f"{L7_ATTACK_DATA_DIR}/l7_attacks.db"
 L7_ATTACK_ARCHIVE_DIR = f"{L7_ATTACK_DATA_DIR}/archive"
+
+# Proxy Shield panel ingest (same auth as report_l7_attack)
+SHIELD_SHARING_REPORT_URL = f"{API_BASE_URL}/report_sharing_event"
+SHIELD_MAC_SCAN_REPORT_URL = f"{API_BASE_URL}/report_mac_scan"
+SHIELD_DECISION_REPORT_URL = f"{API_BASE_URL}/report_shield_decision"
+SHIELD_REPORT_FLUSH_INTERVAL = float(os.environ.get("SHIELD_REPORT_FLUSH_INTERVAL", "2"))
+SHIELD_REPORT_BATCH_MAX = int(os.environ.get("SHIELD_REPORT_BATCH_MAX", "50"))
+
+# Shared bad-IP feeds (Spamhaus DROP + FireHOL level1)
+SHIELD_FEED_SYNC_INTERVAL = int(os.environ.get("SHIELD_FEED_SYNC_INTERVAL", "3600"))
+SHIELD_FEED_SPAMHAUS_URL = os.environ.get(
+    "SHIELD_FEED_SPAMHAUS_URL",
+    "https://www.spamhaus.org/drop/drop.txt",
+)
+SHIELD_FEED_FIREHOL_URL = os.environ.get(
+    "SHIELD_FEED_FIREHOL_URL",
+    "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
+)
 
 # Redis configuration
 REDIS_SOCK = "/tmp/redis.sock"

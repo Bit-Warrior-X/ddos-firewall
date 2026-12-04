@@ -13,6 +13,9 @@ EBPF_DIR = os.path.join(ROOT_DIR, "..", "ebpf_firewall")
 extensions = [
     Extension("core.database", ["core/database.py"]),
     Extension("core.api_client", ["core/api_client.py"]),
+    Extension("core.report_spool", ["core/report_spool.py"]),
+    Extension("core.l4_attack_archive", ["core/l4_attack_archive.py"]),
+    Extension("core.log_retention", ["core/log_retention.py"]),
     Extension("core.firewall", ["core/firewall.py"]),
     Extension("core.redis_client", ["core/redis_client.py"]),
     Extension("core.listening_ports", ["core/listening_ports.py"]),
@@ -30,6 +33,9 @@ extensions = [
     Extension("core.l7_escalate", ["core/l7_escalate.py"]),
     Extension("core.metrics_sync", ["core/metrics_sync.py"]),
     Extension("core.backend_whitelist", ["core/backend_whitelist.py"]),
+    Extension("core.shield_config", ["core/shield_config.py"]),
+    Extension("core.shield_report_sync", ["core/shield_report_sync.py"]),
+    Extension("core.feed_sync", ["core/feed_sync.py"]),
     Extension("core.initializer", ["core/initializer.py"]),
     Extension("core.app_factory", ["core/app_factory.py"]),
     Extension("utils.auth", ["utils/auth.py"]),
@@ -38,6 +44,7 @@ extensions = [
     Extension("routes.l7_routes", ["routes/l7_routes.py"]),
     Extension("routes.common_routes", ["routes/common_routes.py"]),
     Extension("routes.internal_routes", ["routes/internal_routes.py"]),
+    Extension("routes.attack_routes", ["routes/attack_routes.py"]),
     Extension(
         "core._license_native",
         sources=[

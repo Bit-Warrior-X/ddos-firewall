@@ -169,6 +169,20 @@ def build_edge_configure_payload(token: str) -> Dict[str, Any]:
                 "server_default_ports_conf": ports_conf,
             },
         }
+    # Bad IP feeds health for panel Overview chip (always present).
+    try:
+        payload["shield_feeds"] = RedisClient.get_shield_feeds_health() or {
+            "ok": False,
+            "updated_at": 0,
+            "total_cidrs": 0,
+        }
+    except Exception as exc:
+        payload["shield_feeds"] = {
+            "ok": False,
+            "updated_at": 0,
+            "total_cidrs": 0,
+            "error": str(exc),
+        }
     return payload
 
 

@@ -1012,6 +1012,120 @@ class RedisClient:
         except Exception as e:
             return False, str(e)
 
+    # -----------------------------
+    # Proxy Shield (per-site)
+    # -----------------------------
+    SHIELD_CHANNEL = "shield:updates"
+    SHIELD_REPORT_QUEUE = "shield:report_queue"
+    SHIELD_FEEDS_HEALTH_KEY = "shield:feeds:health"
+    SHIELD_FEEDS_CIDRS_KEY = "shield:feeds:cidrs"
+
+    @staticmethod
+    def store_site_shield(site_id: int, payload: Dict) -> tuple:
+        """Store shield:{site_id} JSON and publish shield:updates for hot reload."""
+        try:
+            if not isinstance(payload, dict):
+                return False, "shield payload must be object"
+            rcli = RedisClient.get_client()
+            key = f"shield:{int(site_id)}"
+            doc = dict(payload)
+            doc["site_id"] = int(site_id)
+            doc["updated_at"] = int(time.time())
+            value = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+            pipe = rcli.pipeline()
+            pipe.set(key, value)
+            pipe.publish(RedisClient.SHIELD_CHANNEL, key)
+            pipe.execute()
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def get_site_shield(site_id: int) -> Optional[Dict]:
+        """Return parsed shield:{site_id} or None."""
+        try:
+            raw = RedisClient.get_client().get(f"shield:{int(site_id)}")
+            if not raw:
+                return None
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def delete_site_shield(site_id: int) -> tuple:
+        """Delete shield:{site_id} and publish shield:updates."""
+        try:
+            rcli = RedisClient.get_client()
+            key = f"shield:{int(site_id)}"
+            pipe = rcli.pipeline()
+            pipe.delete(key)
+            pipe.publish(RedisClient.SHIELD_CHANNEL, f"shield_deleted:{int(site_id)}")
+            pipe.execute()
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def enqueue_shield_report(kind: str, payload: Dict) -> bool:
+        """Push a panel report job onto shield:report_queue (RPUSH)."""
+        try:
+            if not isinstance(payload, dict):
+                return False
+            item = {
+                "kind": str(kind or ""),
+                "payload": payload,
+                "enqueued_at": int(time.time()),
+            }
+            RedisClient.get_client().rpush(
+                RedisClient.SHIELD_REPORT_QUEUE,
+                json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+            )
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def store_shield_feeds_health(health: Dict) -> tuple:
+        try:
+            rcli = RedisClient.get_client()
+            rcli.set(
+                RedisClient.SHIELD_FEEDS_HEALTH_KEY,
+                json.dumps(health, ensure_ascii=False, separators=(",", ":")),
+            )
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def get_shield_feeds_health() -> Dict:
+        try:
+            raw = RedisClient.get_client().get(RedisClient.SHIELD_FEEDS_HEALTH_KEY)
+            if not raw:
+                return {}
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def store_shield_feed_cidrs(cidrs: List[str]) -> tuple:
+        """Replace fleet feed CIDR list used by Athens early deny."""
+        try:
+            rcli = RedisClient.get_client()
+            value = json.dumps(
+                {"cidrs": list(cidrs or []), "updated_at": int(time.time())},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            pipe = rcli.pipeline()
+            pipe.set(RedisClient.SHIELD_FEEDS_CIDRS_KEY, value)
+            pipe.publish(RedisClient.SHIELD_CHANNEL, RedisClient.SHIELD_FEEDS_CIDRS_KEY)
+            pipe.execute()
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
     @staticmethod
     def store_site_ssl(site_id: int, domain: str, ssl_payload: Dict) -> tuple:
         """Store site SSL material under ssl:{site_id} for OpenResty SNI.
@@ -1160,7 +1274,8 @@ class RedisClient:
                 keys_to_delete.add(key)
 
             for prefix in ("cache", "listening", "upstreamservers",
-                           RedisClient.ORIGINROUTES_PREFIX, "compress", "ssl"):
+                           RedisClient.ORIGINROUTES_PREFIX, "compress", "ssl",
+                           "shield"):
                 keys_to_delete.add(f"{prefix}:{site_id}")
             keys_to_delete.add(f"site:{site_id}:domain")
 
@@ -1174,6 +1289,11 @@ class RedisClient:
                     pipe.publish("acl:updates", f"waf_deleted:{site_id}:{rule_type}")
                 elif isinstance(key, str) and key.startswith("ssl:"):
                     pipe.publish("ssl:updates", f"ssl_deleted:{site_id}")
+                elif isinstance(key, str) and key.startswith("shield:"):
+                    pipe.publish(
+                        RedisClient.SHIELD_CHANNEL,
+                        f"shield_deleted:{site_id}",
+                    )
             if deleted:
                 pipe.execute()
             return True, deleted

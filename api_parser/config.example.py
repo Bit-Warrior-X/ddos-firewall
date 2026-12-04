@@ -45,6 +45,27 @@ FORCE_IPV4 = True
 # L4-related APIs
 REPORT_XDP_API_URL = f"{API_BASE_URL}/report_xdp"
 
+# Durable outbound spool for report_xdp / report_l7_attack (core/report_spool.py).
+# Outside angelos/ so reinstalls (install.sh, build.sh) do not wipe it.
+REPORT_SPOOL_DB = "/usr/local/share/dorian/spool/angelos/reports.db"
+REPORT_SPOOL_MAX_EVENTS = 50000
+REPORT_SPOOL_MAX_BYTES = 50 * 1024 * 1024
+REPORT_SPOOL_EXPIRE_DAYS = 7
+# Events per /report_xdp POST (JSON array); 1 disables batching.
+REPORT_SPOOL_BATCH_MAX = 100
+
+# Edge logs live in /usr/local/share/dorian/logs/{angelos,athens,sparta}, outside
+# the install tree; retention / rotation in core/log_retention.py.
+ATTACK_ARCHIVE_RETENTION_DAYS = 30
+ATTACK_ARCHIVE_MAX_BYTES = 1024 ** 3
+SPARTA_LOG_RETENTION_DAYS = 14
+ROTATED_LOG_FILES = (
+    "/usr/local/share/dorian/logs/angelos/angelos.log",
+    "/usr/local/share/dorian/logs/athens/athens_error.log",
+)
+ROTATE_MAX_BYTES = 50 * 1024 * 1024
+ROTATED_LOG_RETENTION_DAYS = 14
+
 # Prefer IPv4 to panel when the edge has no default IPv6 route
 FORCE_IPV4 = True
 

@@ -2092,6 +2092,145 @@ def l7_update_responsefreq():
     )
 
 
+def _apply_site_shield(site_id: int, shield_in) -> tuple:
+    """Normalize and store shield config. Returns (payload_or_None, error_response_or_None)."""
+    from core.shield_config import build_shield_payload
+
+    if shield_in is None:
+        return None, None
+    if not isinstance(shield_in, dict):
+        return None, (
+            jsonify({"status": "error", "message": "Invalid 'shield' (must be object)."}),
+            400,
+        )
+
+    settings_in = _pick_field(shield_in, "settings", default={})
+    filters_in = _pick_field(shield_in, "filters", default=[])
+    user_blocks_in = _pick_field(
+        shield_in, "user_blocks", "userBlocks", default=[]
+    )
+    closed_users_in = _pick_field(
+        shield_in, "closed_users", "closedUsers", default=[]
+    )
+    payload, err = build_shield_payload(
+        settings_in, filters_in, user_blocks_in, closed_users_in
+    )
+    if err:
+        return None, (jsonify({"status": "error", "message": err}), 400)
+
+    ok, store_err = RedisClient.store_site_shield(site_id, payload)
+    if not ok:
+        return None, (
+            jsonify({
+                "status": "error",
+                "message": "Failed to write shield config to Redis.",
+                "details": store_err or "Unknown error",
+            }),
+            500,
+        )
+
+    # Map attackMode onto server-scoped l7guard attack_detect (best-effort).
+    try:
+        settings = (payload or {}).get("settings") or {}
+        mode = str(settings.get("attackMode") or "auto").lower()
+        overrides = dict(RedisClient.get_l7guard_overrides() or {})
+        if mode == "off":
+            overrides["attack_detect"] = False
+        else:
+            overrides["attack_detect"] = True
+            # auto/always: raise floors toward PDF threshold when always on
+            thr = int(settings.get("attackThresholdRpm") or 3000)
+            if mode == "always":
+                overrides["attack_floor_flood"] = max(50, thr // 60)
+            elif mode == "auto":
+                overrides["attack_floor_flood"] = max(
+                    100, min(500, thr // 60)
+                )
+        RedisClient.store_l7guard_config(overrides)
+    except Exception as exc:
+        print(f"[SHIELD] l7guard attackMode map failed: {exc}", flush=True)
+
+    return payload, None
+
+
+@l7_bp.route('/l7_update_shield', methods=['POST'])
+@token_required
+def l7_update_shield():
+    """Push Proxy Shield settings/filters/user gates for one site.
+
+    Expected JSON:
+      {
+        "site_id": 42,
+        "domain": "cdn.example.com",
+        "settings": { ... ShieldSettings ... },
+        "filters": [ ... ],
+        "user_blocks": [ ... ],
+        "closed_users": [ ... ]
+      }
+
+    Hot-reloads via Redis shield:{site_id} + publish shield:updates (no stream drop).
+    """
+    if not _l7_licensed():
+        return _l7_license_error()
+    data, err = _json_object_or_error()
+    if err:
+        return err
+
+    site_id, err = _require_int_id(data, "site_id", "siteId")
+    if err:
+        return err
+
+    site_gate = site_license_gate_response(site_id)
+    if site_gate is not None:
+        return site_gate
+
+    payload, err_resp = _apply_site_shield(site_id, {
+        "settings": _pick_field(data, "settings", default={}),
+        "filters": _pick_field(data, "filters", default=[]),
+        "user_blocks": _pick_field(data, "user_blocks", "userBlocks", default=[]),
+        "closed_users": _pick_field(data, "closed_users", "closedUsers", default=[]),
+    })
+    if err_resp:
+        return err_resp
+
+    domain = str(_pick_field(data, "domain", default="") or "").strip()
+    settings = (payload or {}).get("settings") or {}
+    return jsonify({
+        "status": "success",
+        "message": "Shield configuration applied.",
+        "site_id": site_id,
+        "domain": domain,
+        "filtersCount": len((payload or {}).get("filters") or []),
+        "userBlocksCount": len((payload or {}).get("user_blocks") or []),
+        "closedUsersCount": len((payload or {}).get("closed_users") or []),
+        "attackMode": settings.get("attackMode"),
+        "smartMode": settings.get("smartMode"),
+    }), 200
+
+
+@l7_bp.route('/l7_shield', methods=['GET'])
+def l7_shield_get():
+    """Return stored shield config for a site (?site_id=)."""
+    if not _request_token_ok():
+        return jsonify({"status": "error", "message": "Invalid token"}), 403
+    if not _l7_licensed():
+        return _l7_license_error()
+
+    raw = request.args.get("site_id") or request.args.get("siteId")
+    try:
+        site_id = int(raw)
+    except (TypeError, ValueError):
+        return jsonify({"status": "error", "message": "Missing or invalid site_id"}), 400
+
+    doc = RedisClient.get_site_shield(site_id)
+    return jsonify({
+        "status": "success",
+        "site_id": site_id,
+        "shield": doc,
+        "feeds": RedisClient.get_shield_feeds_health(),
+    }), 200
+
+
 @l7_bp.route('/l7_update_site', methods=['POST'])
 def l7_update_site():
     """Receive full per-site L7 configuration from Dorian and store in Redis.
@@ -2102,6 +2241,7 @@ def l7_update_site():
         "site_id": 55,
         "domain": "www.example.com",
         "ssl": { ssl_type, ssl_cert, ssl_cert_key },  # ssl_type=none => HTTP-only
+        "shield": { settings, filters, user_blocks, closed_users },  # optional
         "waf_rules": {
           "waf_rule_id": 42,
           "waf_whitelist": [...],
@@ -2332,6 +2472,13 @@ def l7_update_site():
             "details": err or "Unknown error",
         }), 500
 
+    shield_in = _pick_field(data, "shield")
+    shield_payload = None
+    if shield_in is not None:
+        shield_payload, shield_err = _apply_site_shield(site_id, shield_in)
+        if shield_err:
+            return shield_err
+
     return jsonify({
         "status": "success",
         "message": "Site configuration applied.",
@@ -2340,6 +2487,7 @@ def l7_update_site():
         "domain": domain,
         "sslStored": ssl_stored,
         "sslHttpOnly": ssl_http_only,
+        "shieldApplied": shield_payload is not None,
         "wafRulesCount": waf_counts,
         "cacheRulesCount": len(redis_cache),
         "httpPortsCount": len(redis_listening.get("http_ports", [])),

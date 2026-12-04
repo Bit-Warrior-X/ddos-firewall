@@ -15,8 +15,11 @@ With no argument, uses the newest tarball in setup/dist/.
 
 Existing firewall.config, firewall database, angelos config.py, Athens
 certificates, GeoIP MMDB under athens/nginx/lua/geoip2,
-/usr/local/share/dorian/license (token/machine_id), and
-/usr/local/share/dorian/licenses (dorian.v2 .dlic + bridge.lic) are kept.
+/usr/local/share/dorian/license (token/machine_id),
+/usr/local/share/dorian/licenses (dorian.v2 .dlic + bridge.lic), Athens L7
+incidents, and the angelos report spool are kept. Logs live in
+/usr/local/share/dorian/logs/{angelos,athens,sparta} and are never touched;
+logs from older installs are moved there once.
 dev in firewall.config is set to this machine's main NIC.
 EOF
 }
@@ -109,27 +112,72 @@ if [[ -f "${DORIAN_DIR}/licenses/edge.dlic" || -f "${DORIAN_DIR}/licenses/bridge
     "${DORIAN_DIR}/licenses/sparta.lic" \
     "${DORIAN_DIR}/licenses/athens.lic"
 fi
-# /access_logs must keep 7 days across upgrades; move (not copy) since it can be large.
-ACCESS_LOG_DIR="${DORIAN_DIR}/athens/nginx/logs/access"
-ACCESS_LOG_KEEP="${DORIAN_DIR}/.athens-access-logs"
-if [[ -d "${ACCESS_LOG_DIR}" ]]; then
-  rm -rf "${ACCESS_LOG_KEEP}"
-  mv "${ACCESS_LOG_DIR}" "${ACCESS_LOG_KEEP}"
+# Logs live in logs/{angelos,athens,sparta}, outside the component dirs, so an
+# install never removes them and services keep appending. Older installs kept
+# them in-tree: move those once (hard links, no extra space), then leave
+# symlinks at the old paths for existing readers (panel Full log / backfill
+# over SSH, edited firewall.config).
+LOG_ROOT="${DORIAN_DIR}/logs"
+mkdir -p "${LOG_ROOT}/angelos" "${LOG_ROOT}/athens/access" "${LOG_ROOT}/sparta/attacks"
+
+# migrate_log_dir OLD NEW: merge an in-tree log dir into NEW (never overwrites).
+migrate_log_dir() {
+  local old="$1" new="$2"
+  [[ -d "${old}" && ! -L "${old}" ]] || return 0
+  mkdir -p "${new}"
+  if ! cp -a -l -n "${old}/." "${new}/" 2>/dev/null && ! cp -a -n "${old}/." "${new}/"; then
+    echo "warning: could not move logs ${old} -> ${new}; they are removed with the old install" >&2
+    return 0
+  fi
+  rm -rf "${old}"
+  echo "Moved logs ${old} -> ${new}"
+}
+migrate_log_dir "${DORIAN_DIR}/sparta/logs" "${LOG_ROOT}/sparta"
+migrate_log_dir "${DORIAN_DIR}/athens/nginx/logs/access" "${LOG_ROOT}/athens/access"
+OLD_ATHENS_ERR="${DORIAN_DIR}/athens/nginx/logs/athens_error.log"
+if [[ -f "${OLD_ATHENS_ERR}" && ! -L "${OLD_ATHENS_ERR}" ]]; then
+  cat "${OLD_ATHENS_ERR}" >> "${LOG_ROOT}/athens/athens_error.log"
+  rm -f "${OLD_ATHENS_ERR}"
 fi
+
+# Data (not logs) that must outlive upgrades: L7 incident store.
+# Angelos' report spool lives outside the component dirs (spool/angelos).
+KEEP_DIRS=(
+  "athens/attacks"
+)
+KEEP_ROOT="${DORIAN_DIR}/.upgrade-keep"
+rm -rf "${KEEP_ROOT}"
+for rel in "${KEEP_DIRS[@]}"; do
+  if [[ -d "${DORIAN_DIR}/${rel}" ]]; then
+    mkdir -p "$(dirname "${KEEP_ROOT}/${rel}")"
+    mv "${DORIAN_DIR}/${rel}" "${KEEP_ROOT}/${rel}"
+  fi
+done
 rm -rf "${DORIAN_DIR}/angelos" "${DORIAN_DIR}/sparta" "${DORIAN_DIR}/athens"
 cp -a "${STAGE}/angelos" "${DORIAN_DIR}/angelos"
 cp -a "${STAGE}/sparta" "${DORIAN_DIR}/sparta"
 cp -a "${STAGE}/athens" "${DORIAN_DIR}/athens"
+for rel in "${KEEP_DIRS[@]}"; do
+  mkdir -p "$(dirname "${DORIAN_DIR}/${rel}")"
+  if [[ -d "${KEEP_ROOT}/${rel}" ]]; then
+    rm -rf "${DORIAN_DIR}/${rel}"
+    mv "${KEEP_ROOT}/${rel}" "${DORIAN_DIR}/${rel}"
+  else
+    mkdir -p "${DORIAN_DIR}/${rel}"
+  fi
+done
+rm -rf "${KEEP_ROOT}"
+
+rm -rf "${DORIAN_DIR}/sparta/logs" "${DORIAN_DIR}/athens/nginx/logs/access"
 mkdir -p "${DORIAN_DIR}/athens/nginx/logs"
-if [[ -d "${ACCESS_LOG_KEEP}" ]]; then
-  rm -rf "${ACCESS_LOG_DIR}"
-  mv "${ACCESS_LOG_KEEP}" "${ACCESS_LOG_DIR}"
-else
-  mkdir -p "${ACCESS_LOG_DIR}"
-fi
+ln -sfn "${LOG_ROOT}/sparta" "${DORIAN_DIR}/sparta/logs"
+ln -sfn "${LOG_ROOT}/athens/access" "${DORIAN_DIR}/athens/nginx/logs/access"
 
 if [[ -f "${STASH}/firewall.config" ]]; then
   cp -a "${STASH}/firewall.config" "${DORIAN_DIR}/sparta/firewall.config"
+  # Point the old default log paths at the new log root (custom paths untouched).
+  sed -i -E '/^[[:space:]]*(log|attack_log_dir)[[:space:]]*=/ s#/usr/local/share/dorian/sparta/logs#'"${LOG_ROOT}"'/sparta#' \
+    "${DORIAN_DIR}/sparta/firewall.config"
 fi
 if [[ -f "${STASH}/firewall_control.db" ]]; then
   cp -a "${STASH}/firewall_control.db" "${DORIAN_DIR}/sparta/firewall_control.db"

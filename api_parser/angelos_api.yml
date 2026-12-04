@@ -38,6 +38,16 @@ info:
     - `/report_edge_metrics` — closed Sparta + Athens metrics buckets (batched)
     - `/report_cache_hit`, `/report_l7_attack`, `/report_xdp` — specialized reports
 
+    `/report_xdp` and `/report_l7_attack` events go through a durable on-disk
+    spool (`/usr/local/share/dorian/spool/angelos/reports.db`): kept until the
+    panel answers 2xx (5xx / 408 / 429 / network errors retried 1 s … 60 s,
+    401/403 every 5 min, other 4xx dropped, expired after 7 days), delivered in
+    order per `req_id`, `/report_xdp` batched as a JSON array. Each event has a
+    stable `event_id` (`<req_id>:<command>:<data>[:<ip>:<unix block time>]`,
+    L7 updates `<req_id>:report_l7_attack:attack_update:<updated_at>`) and
+    `time` is the edge event time as RFC 3339 with offset
+    (`2026-11-30T13:02:03+01:00`).
+
     This spec is derived from Dorian back-end callers in `internal/api/l7_site_push.go`,
     `internal/api/handlers.go`, and `internal/api/agent_client.go`.
   version: 1.2.0
@@ -165,6 +175,48 @@ paths:
       responses:
         "200":
           description: Removed
+
+  /API/attacks:
+    get:
+      tags: [L4 Firewall]
+      summary: L4 + L7 attack list for panel reconciliation
+      description: |
+        Every attack that started, ended or is still active at or after
+        `since`, oldest first. L4 entries come from Sparta attack archives
+        (`/usr/local/share/dorian/logs/sparta/attacks/*-req_<id>.log`, kept 30 days), L7 entries from
+        the Athens incident store (full incident: `GET /API/L7/l7_attack?id=`).
+        Times are unix seconds (UTC); active attacks have no `ended_at`.
+
+        Auth: `X-Dorian-Timestamp: <unix s>` and
+        `X-Dorian-Signature: v1=<hex hmac_sha256(agent token, METHOD\npath\nts\nsha256_hex(body))>`
+        (±300 s; `path` without or with the query string), or the agent token
+        as `Authorization: Bearer` / `?token=`.
+      parameters:
+        - { name: since, in: query, schema: { type: integer, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, default: 200, maximum: 1000 } }
+      responses:
+        "200":
+          description: Attack list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [req_id, layer, status, started_at]
+                      properties:
+                        req_id: { type: string }
+                        layer: { type: string, enum: [L4, L7] }
+                        status: { type: string, enum: [active, ended] }
+                        started_at: { type: integer }
+                        ended_at: { type: integer }
+                        classes: { type: array, items: { type: string }, description: L4 only }
+                        vectors: { type: array, items: { type: string }, description: L7 only }
+        "403":
+          description: Bad signature / token
 
   /report_edge_metrics:
     post:
@@ -1016,6 +1068,57 @@ paths:
         "4XX":
           $ref: "#/components/responses/AgentError"
 
+  /API/L7/l7_update_shield:
+    post:
+      tags: [L7 Traffic]
+      summary: Push Proxy Shield settings for a site
+      description: |
+        Stores `shield:{site_id}` (settings, filters, user_blocks, closed_users)
+        and publishes `shield:updates` for hot reload without dropping streams.
+        Also accepted nested as `shield` on `l7_update_site`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [site_id]
+              properties:
+                site_id: { type: integer }
+                domain: { type: string }
+                settings: { type: object }
+                filters: { type: array, items: { type: object } }
+                user_blocks: { type: array, items: { type: object } }
+                closed_users: { type: array, items: { type: object } }
+            example:
+              site_id: 42
+              domain: cdn.example.com
+              settings:
+                attackMode: auto
+                scanTrapEnabled: true
+                sharingEnabled: true
+              filters: []
+              user_blocks: []
+              closed_users: []
+      responses:
+        "200":
+          description: Shield config applied
+        "4XX":
+          $ref: "#/components/responses/AgentError"
+
+  /API/L7/l7_shield:
+    get:
+      tags: [L7 Traffic]
+      summary: Get stored Proxy Shield config
+      parameters:
+        - in: query
+          name: site_id
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Shield document + feeds health
+
   /API/L7/l7_update_site:
     post:
       tags: [L7 Traffic]
@@ -1026,6 +1129,7 @@ paths:
         `waf_rule_id`, compress, cache rules, selected HTTP/HTTPS site
         listening ports, upstream servers, and optional per-port
         `origin_routes` (preferred over the flat `upstream_servers` union).
+        Optional nested `shield` applies Proxy Shield in the same push.
       requestBody:
         required: true
         content:

@@ -290,16 +290,37 @@ function _M.run()
         end
     end
 
-    for rule_id = 1, 9 do
-        local ret = handle_acl.process_acl_id(rule_id)
-        local res = handle_result(rule_id, ret)
-        -- An allow (whitelist) match skips the remaining rules but must still
-        -- pick the origin below; returning here left $backend empty (500).
+    -- Whitelist (ACL id 1) first so Shield can skip most denies for trusted IPs.
+    local whitelisted = false
+    do
+        local ret = handle_acl.process_acl_id(1)
+        local res = handle_result(1, ret)
         if res == "allow" then
-            break
-        end
-        if res ~= "no_rule" then
+            whitelisted = true
+        elseif res ~= "no_rule" then
             return
+        end
+    end
+
+    -- Proxy Shield pipeline (feeds, access mode, traps, filters, sharing, …).
+    local ok_sh, shield = pcall(require, "resty.shield")
+    if ok_sh and shield and shield.run then
+        local refused = shield.run(site_id, { whitelisted = whitelisted })
+        if refused then
+            return
+        end
+    end
+
+    if not whitelisted then
+        for rule_id = 2, 9 do
+            local ret = handle_acl.process_acl_id(rule_id)
+            local res = handle_result(rule_id, ret)
+            if res == "allow" then
+                break
+            end
+            if res ~= "no_rule" then
+                return
+            end
         end
     end
 

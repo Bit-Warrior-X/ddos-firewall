@@ -76,51 +76,21 @@ class APIClient:
             return False, str(e)
 
     @staticmethod
-    def send_report_xdp(payload: Dict[str, Any]) -> bool:
-        """Send report log to API. Failures are logged; callers must check the result."""
-        ok, _retriable = APIClient.post_report_xdp(payload)
-        return ok
+    def post_report(url: str, body: Any, token: str, timeout: float = 15) -> tuple:
+        """POST a JSON report (object or array) without raising.
 
-    @staticmethod
-    def post_report_xdp(payload: Dict[str, Any]) -> tuple:
-        """POST one report. Returns (ok, retriable)."""
+        Returns (http_status or None on connection error / timeout,
+        response body, error text). The caller classifies the result.
+        """
         headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         try:
-            response = _session().post(
-                config.REPORT_XDP_API_URL,
-                headers=headers,
-                json=payload,
-                timeout=5,
-            )
-            response.raise_for_status()
-            return True, False
+            response = _session().post(url, headers=headers, json=body, timeout=timeout)
         except requests.exceptions.RequestException as exc:
-            response = getattr(exc, "response", None)
-            status = response.status_code if response is not None else None
-            body = ""
-            if response is not None and response.text:
-                body = response.text.replace("\n", " ")[:300]
-            retriable = isinstance(
-                exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
-            ) or status in (429, 500, 502, 503, 504)
-            print(
-                "[API_PARSER] report_xdp failed command="
-                + str(payload.get("command") or "")
-                + " data="
-                + str(payload.get("data") or payload.get("attack_type") or "")
-                + " req_id="
-                + str(payload.get("req_id") or "")
-                + " status="
-                + str(status)
-                + " retriable="
-                + str(retriable)
-                + " error="
-                + str(exc)
-                + " body="
-                + str(body),
-                flush=True,
-            )
-            return False, retriable
+            return None, "", str(exc)
+        text = (response.text or "").replace("\n", " ")[:1000]
+        return response.status_code, text, "" if response.ok else f"HTTP {response.status_code}"
 
     @staticmethod
     def notify_temporary_blacklist_added(item: Dict[str, Any]) -> bool:
@@ -181,36 +151,61 @@ class APIClient:
             return False
 
     @staticmethod
-    def report_l7_attack(payload: Dict[str, Any]) -> bool:
-        """Push an L7 attack incident event (start / update / stop) to the panel."""
+    def _post_panel(
+        url: str, payload: Dict[str, Any], log_tag: str
+    ) -> tuple:
+        """POST JSON to panel with edge token (Bearer + body token).
+
+        Returns (ok: bool, http_status: Optional[int]).
+        """
         headers = {"Content-Type": "application/json"}
-        token = payload.get("token") or get_token()
+        body = dict(payload or {})
+        token = body.get("token") or get_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        url = getattr(config, "L7_ATTACK_REPORT_URL", None) or (
-            f"{config.API_BASE_URL}/report_l7_attack"
-        )
+            body.setdefault("token", token)
         try:
             response = _session().post(
                 url,
                 headers=headers,
-                json=payload,
+                json=body,
                 timeout=30,
             )
             response.raise_for_status()
-            return True
+            return True, response.status_code
         except requests.exceptions.RequestException as e:
-            body = ""
+            resp_body = ""
             resp = getattr(e, "response", None)
+            status = getattr(resp, "status_code", None) if resp is not None else None
             if resp is not None and getattr(resp, "text", None):
-                body = resp.text.replace("\n", " ")[:300]
+                resp_body = resp.text.replace("\n", " ")[:300]
             print(
-                f"[L7_ATTACK] report_l7_attack {payload.get('data')} "
-                f"id={payload.get('req_id')} failed: {e}"
-                + (f" body={body}" if body else ""),
+                f"[{log_tag}] POST {url} failed: {e}"
+                + (f" body={resp_body}" if resp_body else ""),
                 flush=True,
             )
-            return False
+            return False, status
+
+    @staticmethod
+    def report_sharing_event(payload: Dict[str, Any]) -> tuple:
+        url = getattr(config, "SHIELD_SHARING_REPORT_URL", None) or (
+            f"{config.API_BASE_URL}/report_sharing_event"
+        )
+        return APIClient._post_panel(url, payload, "SHIELD")
+
+    @staticmethod
+    def report_mac_scan(payload: Dict[str, Any]) -> tuple:
+        url = getattr(config, "SHIELD_MAC_SCAN_REPORT_URL", None) or (
+            f"{config.API_BASE_URL}/report_mac_scan"
+        )
+        return APIClient._post_panel(url, payload, "SHIELD")
+
+    @staticmethod
+    def report_shield_decision(payload: Dict[str, Any]) -> tuple:
+        url = getattr(config, "SHIELD_DECISION_REPORT_URL", None) or (
+            f"{config.API_BASE_URL}/report_shield_decision"
+        )
+        return APIClient._post_panel(url, payload, "SHIELD")
 
     @staticmethod
     def report_cache_hit(payload: Dict[str, Any]) -> bool:

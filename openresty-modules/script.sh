@@ -293,8 +293,8 @@ else
       --prefix="${INSTALL_PREFIX}" \
       --conf-path="${INSTALL_PREFIX}/nginx/conf/athens.conf" \
       --pid-path="${INSTALL_PREFIX}/nginx/logs/athens.pid" \
-      --error-log-path="${INSTALL_PREFIX}/nginx/logs/athens_error.log" \
-      --http-log-path="${INSTALL_PREFIX}/nginx/logs/athens_access.log" \
+      --error-log-path="/usr/local/share/dorian/logs/athens/athens_error.log" \
+      --http-log-path="/usr/local/share/dorian/logs/athens/athens_access.log" \
       --lock-path="${INSTALL_PREFIX}/nginx/logs/athens.lock" \
       --add-module=../ngx_acl \
       --add-module=../ngx_lic/ \
@@ -382,8 +382,10 @@ rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/fastcgi_temp"
 rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/proxy_temp"
 rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/scgi_temp"
 rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/uwsgi_temp"
+# nginx/logs only holds pid/lock; logs live in /usr/local/share/dorian/logs/athens
+# (install.sh links nginx/logs/access there for old readers).
 rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/logs"
-mkdir -p "${PAYLOAD_ATHENS_DIR}/nginx/logs/access"
+mkdir -p "${PAYLOAD_ATHENS_DIR}/nginx/logs"
 rm -rf "${PAYLOAD_ATHENS_DIR}/nginx/sbin/nginx.old"
 rm -rf "${PAYLOAD_ATHENS_DIR}/site"
 rm -rf "${PAYLOAD_ATHENS_DIR}/COPYRIGHT"

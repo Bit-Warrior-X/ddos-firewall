@@ -9,9 +9,10 @@ Polls the Athens internal listener every L7_ATTACK_POLL_INTERVAL seconds:
 Every incident is upserted into SQLite (L7_ATTACK_DB) and archived as JSON in
 L7_ATTACK_ARCHIVE_DIR once it ends. Panel reports (POST report_l7_attack):
 attack_start once, attack_update every L7_ATTACK_UPDATE_INTERVAL while the
-attack is active, attack_stop with the final snapshot. Undelivered start/stop
-reports are retried on later polls with backoff, so incidents that happen
-while the panel or angelos is down are still delivered.
+attack is active, attack_stop with the final snapshot. Reports are written to
+the durable report spool (core.report_spool), which delivers them in order
+and retries until the panel accepts them; start_reported / stop_reported mean
+"stored in the spool". Spool write failures are retried on later polls.
 
 IPs blocked by l7_guard are dropped by XDP afterwards, so L7 stops seeing
 them. Each snapshot is enriched with sparta's per-IP drop counters
@@ -31,8 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 import config
-from core.api_client import APIClient
-from utils.auth import get_token
+from core import report_spool
 
 ATHENS_BASE = getattr(config, "L7_CACHE_PURGE_BASE", "http://127.0.0.1:9000").rstrip("/")
 POLL_INTERVAL = int(getattr(config, "L7_ATTACK_POLL_INTERVAL", 5))
@@ -342,23 +342,34 @@ def _enrich_xdp(snap: Dict[str, Any]) -> None:
     }
 
 
-def _payload(token: str, data: str, snap: Dict[str, Any]) -> Dict[str, Any]:
+def _event_time(data: str, snap: Dict[str, Any]) -> int:
+    """When the reported event happened on the edge (not when it is sent)."""
+    now = int(time.time())
+    if data == "attack_start":
+        return int(snap.get("started_at") or now)
+    if data == "attack_stop":
+        return int(snap.get("ended_at") or snap.get("updated_at") or now)
+    return int(snap.get("updated_at") or now)
+
+
+def _payload(data: str, snap: Dict[str, Any]) -> Dict[str, Any]:
     attack = _normalize_snapshot(dict(snap))
     if data != "attack_stop":
         attack.pop("timeline", None)
     return {
-        "token": token,
         "command": "report_l7_attack",
         "data": data,
         "req_id": str(snap["id"]),
-        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "time": str(_event_time(data, snap)),
         "reported_at": int(time.time()),
         "attack": attack,
     }
 
 
-def _report(token: str, data: str, snap: Dict[str, Any]) -> bool:
-    return APIClient.report_l7_attack(_payload(token, data, snap))
+def _report(data: str, snap: Dict[str, Any]) -> bool:
+    """Store the report in the durable spool; the spool worker delivers it."""
+    coalesce = f"l7:{snap['id']}:attack_update" if data == "attack_update" else None
+    return report_spool.enqueue(report_spool.ENDPOINT_L7, _payload(data, snap), coalesce_key=coalesce)
 
 
 def _schedule_retry(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
@@ -370,7 +381,7 @@ def _schedule_retry(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
     )
 
 
-def _handle_active(conn: sqlite3.Connection, token: str, snap: Dict[str, Any]) -> None:
+def _handle_active(conn: sqlite3.Connection, snap: Dict[str, Any]) -> None:
     _enrich_xdp(snap)
     _upsert(conn, snap)
     row = _get_row(conn, str(snap["id"]))
@@ -384,7 +395,7 @@ def _handle_active(conn: sqlite3.Connection, token: str, snap: Dict[str, Any]) -
             )
         if now < row["next_retry_at"]:
             return
-        if _report(token, "attack_start", snap):
+        if _report("attack_start", snap):
             conn.execute(
                 "UPDATE l7_attacks SET start_reported = 1, last_update_at = ?, retry_count = 0, "
                 "next_retry_at = 0 WHERE id = ?",
@@ -393,12 +404,12 @@ def _handle_active(conn: sqlite3.Connection, token: str, snap: Dict[str, Any]) -
         else:
             _schedule_retry(conn, row)
     elif now - row["last_update_at"] >= UPDATE_INTERVAL:
-        # Updates are best-effort; the next one carries fresher data anyway.
-        _report(token, "attack_update", snap)
+        # An undelivered update is replaced by the newer one (coalesced in the spool).
+        _report("attack_update", snap)
         conn.execute("UPDATE l7_attacks SET last_update_at = ? WHERE id = ?", (now, row["id"]))
 
 
-def _handle_closed(conn: sqlite3.Connection, token: str, incident_id: str) -> None:
+def _handle_closed(conn: sqlite3.Connection, incident_id: str) -> None:
     row = _get_row(conn, incident_id)
     if row is not None and row["status"] == "ended" and row["stop_reported"]:
         return
@@ -431,11 +442,11 @@ def _handle_closed(conn: sqlite3.Connection, token: str, incident_id: str) -> No
 
     snap = json.loads(row["snapshot"] or "{}")
     if not row["start_reported"]:
-        if not _report(token, "attack_start", snap):
+        if not _report("attack_start", snap):
             _schedule_retry(conn, row)
             return
         conn.execute("UPDATE l7_attacks SET start_reported = 1 WHERE id = ?", (incident_id,))
-    if _report(token, "attack_stop", snap):
+    if _report("attack_stop", snap):
         conn.execute(
             "UPDATE l7_attacks SET stop_reported = 1, retry_count = 0, next_retry_at = 0 WHERE id = ?",
             (incident_id,),
@@ -448,8 +459,6 @@ def sync_once() -> bool:
     ok, summary = _athens_get()
     if not ok or not isinstance(summary, dict):
         return False
-    token = get_token()
-
     with _db_lock:
         conn = _connect()
         try:
@@ -460,7 +469,7 @@ def sync_once() -> bool:
                 if not ok_cur:
                     current = None
             if isinstance(current, dict) and current.get("id"):
-                _handle_active(conn, token, current)
+                _handle_active(conn, current)
                 conn.commit()
 
             known = {str(current_id)} if current_id else set()
@@ -468,17 +477,17 @@ def sync_once() -> bool:
                 incident_id = str((item or {}).get("id") or "")
                 if incident_id:
                     known.add(incident_id)
-                    _handle_closed(conn, token, incident_id)
+                    _handle_closed(conn, incident_id)
                     conn.commit()
 
-            _reconcile_local(conn, token, known)
+            _reconcile_local(conn, known)
             conn.commit()
         finally:
             conn.close()
     return True
 
 
-def _reconcile_local(conn: sqlite3.Connection, token: str, known: set) -> None:
+def _reconcile_local(conn: sqlite3.Connection, known: set) -> None:
     """Close incidents Athens no longer knows (nginx restart lost its shm) and
     keep retrying undelivered stop reports for up to RETRY_GIVE_UP_DAYS."""
     now = int(time.time())
@@ -505,7 +514,7 @@ def _reconcile_local(conn: sqlite3.Connection, token: str, known: set) -> None:
         (now, give_up),
     ).fetchall():
         if row["id"] not in known:
-            _handle_closed(conn, token, row["id"])
+            _handle_closed(conn, row["id"])
 
 
 def _cleanup_old() -> None:
@@ -559,6 +568,38 @@ def list_attacks(since: Optional[int] = None, until: Optional[int] = None,
         item["blocked_ratio"] = round(int(item.get("total_blocked") or 0) / requests, 4) if requests else 0
         item["start_reported"] = bool(item["start_reported"])
         item["stop_reported"] = bool(item["stop_reported"])
+        out.append(item)
+    return out
+
+
+def list_for_reconcile(since: int, limit: int) -> List[Dict[str, Any]]:
+    """Incidents active at or after `since` (started, ended, or still active), oldest first."""
+    if not os.path.exists(DB_PATH):
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, status, started_at, ended_at, vectors FROM l7_attacks "
+            "WHERE started_at >= ? OR ended_at >= ? OR status = 'active' "
+            "ORDER BY started_at LIMIT ?",
+            (int(since), int(since), int(limit)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        # L4-only edge: the incident table was never created.
+        return []
+    finally:
+        conn.close()
+    out = []
+    for row in rows:
+        item = {
+            "req_id": str(row["id"]),
+            "layer": "L7",
+            "status": "active" if row["status"] == "active" else "ended",
+            "started_at": int(row["started_at"]),
+            "vectors": [v for v in (row["vectors"] or "").split(",") if v],
+        }
+        if item["status"] == "ended" and row["ended_at"] is not None:
+            item["ended_at"] = int(row["ended_at"])
         out.append(item)
     return out
 

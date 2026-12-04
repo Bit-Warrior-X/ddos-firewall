@@ -475,7 +475,7 @@ paths:
       summary: Stream raw access / security log records
       description: |
         Streams one JSON object per line (NDJSON), oldest first, for `[start, end)`.
-        The edge must retain at least **7 days** of records.
+        The edge must retain at least **14 days** of records.
 
         - `type=access`: every request
         - `type=security`: only blocked requests (`blocked: true`)

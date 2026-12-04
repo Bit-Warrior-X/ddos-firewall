@@ -369,7 +369,7 @@ After installation, verify services are running:
 ```bash
 # Angelos (API)
 sudo systemctl status angelos
-sudo journalctl -u angelos -f
+sudo tail -f /usr/local/share/dorian/logs/angelos/angelos.log
 
 # Sparta (L4)
 sudo systemctl status sparta
@@ -433,7 +433,7 @@ Key includes:
 | `http_purge_cache.conf` | Redis socket + db for cache purge index |
 | `http_proxy_cache.conf` | Proxy cache zone (`athens_cache`) |
 | `http_shared_dicts.conf` | Lua shared dicts (ACL cache, stats, purge sync) |
-| `http_access_log.conf` | NDJSON request log for `/access_logs` (`nginx/logs/access/`, hourly files, 7-day retention) |
+| `http_access_log.conf` | NDJSON request log for `/access_logs` (`/usr/local/share/dorian/logs/athens/access/`, hourly files, 14-day retention) |
 | `server_main_acl.conf` | Main protected server + Lua access phase |
 | `server_stats_api.conf` | Stats, `/access_logs` and purge API on port 9000 (spec: `openresty-modules/athens-metrics-api.yml`) |
 
@@ -852,7 +852,7 @@ sudo /usr/local/share/dorian/athens/nginx/sbin/nginx -t
 
 # Angelos (API)
 sudo systemctl start angelos
-sudo journalctl -u angelos -f
+sudo tail -f /usr/local/share/dorian/logs/angelos/angelos.log
 
 # Sparta (L4)
 sudo systemctl start sparta
@@ -896,7 +896,7 @@ sudo l4_firewall_cli ADD_IP 192.168.1.100 3600
 sudo systemctl status api_parser
 
 # Check logs
-sudo journalctl -u api_parser -n 50
+sudo tail -n 50 /usr/local/share/dorian/logs/angelos/angelos.log
 
 # Verify Python venv
 ls -la /usr/local/share/api_parser/venv
@@ -963,7 +963,7 @@ ls -la /usr/local/bin/l4_firewall_cli
 ```bash
 sudo systemctl status athens
 sudo /usr/local/share/dorian/athens/nginx/sbin/nginx -t
-sudo tail -f /usr/local/share/dorian/athens/nginx/logs/athens_error.log
+sudo tail -f /usr/local/share/dorian/logs/athens/athens_error.log
 ```
 
 **Cache not purging on expiration:**
@@ -973,7 +973,7 @@ redis-cli -s /tmp/redis.sock CONFIG GET notify-keyspace-events
 # Should include: Exgh$
 
 # Check cache purge sync logs
-grep cache_purge_sync /usr/local/share/dorian/athens/nginx/logs/athens_error.log
+grep cache_purge_sync /usr/local/share/dorian/logs/athens/athens_error.log
 
 # Verify db 2 index keys
 redis-cli -s /tmp/redis.sock -n 2 KEYS '*'
@@ -981,7 +981,7 @@ redis-cli -s /tmp/redis.sock -n 2 KEYS '*'
 
 **ACL rules not applying:**
 ```bash
-grep acl_manager /usr/local/share/dorian/athens/nginx/logs/athens_error.log
+grep acl_manager /usr/local/share/dorian/logs/athens/athens_error.log
 redis-cli -s /tmp/redis.sock GET whitelist
 ```
 
@@ -1071,10 +1071,10 @@ curl -X POST http://localhost:5000/API/L4/firewall_main \
 # Edit config.py: Set appropriate log levels
 
 # View real-time logs
-sudo journalctl -u api_parser -f
+sudo tail -f /usr/local/share/dorian/logs/angelos/angelos.log
 
 # Check Python errors
-sudo journalctl -u api_parser | grep -i error
+sudo grep -i error /usr/local/share/dorian/logs/angelos/angelos.log
 ```
 
 ## Contributing

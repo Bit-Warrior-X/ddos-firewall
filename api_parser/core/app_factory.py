@@ -7,7 +7,10 @@ from routes.l7_routes import l7_bp
 from routes.common_routes import common_bp
 from routes.internal_routes import internal_bp
 from routes.license_routes import license_bp
+from routes.attack_routes import attacks_bp
 from core.fifo_worker import start_fifo_listener
+from core.report_spool import start_report_spool
+from core.log_retention import start_log_retention
 from core.initializer import sync_l4_lists_and_start_firewall
 from core.listening_ports import sync_from_redis_on_startup
 from core.temporary_blacklist_monitor import start_temporary_blacklist_monitor
@@ -16,6 +19,8 @@ from core.edge_list_sync import start_edge_list_sync
 from core.cache_hit_sync import start_cache_hit_sync
 from core.l7_attack_sync import start_l7_attack_sync
 from core.metrics_sync import start_metrics_sync
+from core.shield_report_sync import start_shield_report_sync
+from core.feed_sync import start_feed_sync
 from core.l7_escalate import sync_escalate_backend
 from core import license_check as license_check_mod
 from core.license_check import get_license_info
@@ -46,6 +51,7 @@ def create_app() -> Flask:
     app.register_blueprint(common_bp)
     app.register_blueprint(internal_bp)
     app.register_blueprint(license_bp)
+    app.register_blueprint(attacks_bp)
 
     return app
 
@@ -82,7 +88,13 @@ def initialize_app(start_workers: bool = None):
     except Exception as exc:
         print(f"[INIT] License check failed at boot: {exc}", flush=True)
 
+    # Spool first: reports left over from before a restart resume immediately.
+    try:
+        start_report_spool()
+    except Exception as exc:
+        print(f"[INIT] report spool start failed: {exc}", flush=True)
     start_fifo_listener()
+    start_log_retention()
 
     allows_l4 = bool(info and info.allows_l4)
     allows_l7 = bool(info and info.allows_l7)
@@ -100,6 +112,7 @@ def initialize_app(start_workers: bool = None):
         start_temporary_blacklist_monitor()
         start_cache_hit_sync()
         start_l7_attack_sync()
+        start_shield_report_sync()
     else:
         print("[INIT] Skipping L7 Redis ports / cache-hit / l7-attack sync (not licensed)", flush=True)
 
@@ -112,6 +125,11 @@ def initialize_app(start_workers: bool = None):
     start_license_monitor()
     start_edge_list_sync()
     start_metrics_sync()
+    # Fleet bad-IP feeds (Spamhaus / FireHOL) — useful with or without L7.
+    try:
+        start_feed_sync()
+    except Exception as exc:
+        print(f"[INIT] feed sync start failed: {exc}", flush=True)
 
 def cleanup_on_exit():
     """Cleanup resources on application exit."""

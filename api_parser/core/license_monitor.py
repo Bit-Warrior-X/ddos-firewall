@@ -16,7 +16,7 @@ from typing import Optional
 
 import config
 from core import license_check as license_check_mod
-from core.api_client import APIClient
+from core import report_spool
 from core.backend_whitelist import ensure_backend_ips_whitelisted
 from core.license_check import (
     STATE_ACTIVE,
@@ -28,7 +28,6 @@ from core.license_check import (
     LicenseInfo,
     get_license_info,
 )
-from utils.auth import get_token
 
 CHECK_INTERVAL_SEC = config.LICENSE_CHECK_INTERVAL
 TRANSIENT_RETRY_SEC = 5
@@ -48,25 +47,17 @@ def _report_license_state(state: str, extra: Optional[dict] = None) -> None:
             return
         _last_reported_state = state
 
-    token = get_token()
-    if not token:
-        print(f"[LICENSE_MONITOR] No API token; cannot report license state: {state}")
-        return
-
     payload = {
         "command": "report_license",
         "data": state,
-        "token": token,
+        "time": str(int(time.time())),
     }
     if extra:
         payload["components"] = extra
-    try:
-        if APIClient.send_report_xdp(payload):
-            print(f"[LICENSE_MONITOR] Reported license state to backend: {state}")
-        else:
-            print(f"[LICENSE_MONITOR] Backend did not accept license report: {state}")
-    except Exception as exc:
-        print(f"[LICENSE_MONITOR] Failed to report license state ({state}): {exc}")
+    if report_spool.enqueue(report_spool.ENDPOINT_XDP, payload):
+        print(f"[LICENSE_MONITOR] Queued license state report: {state}")
+    else:
+        print(f"[LICENSE_MONITOR] Failed to queue license state report: {state}")
 
 
 def _systemctl(action: str, unit: str) -> None:

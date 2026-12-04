@@ -117,6 +117,20 @@ function _M.run()
     else
         ngx.log(ngx.ERR, "failed to require resty.access_logs: ", tostring(access_logs))
     end
+
+    local ok_sc, shield_config = pcall(require, "resty.shield_config")
+    if ok_sc and shield_config and shield_config.start then
+        shield_config.start()
+    else
+        ngx.log(ngx.ERR, "failed to require resty.shield_config: ", tostring(shield_config))
+    end
+
+    local ok_sd, shield_decisions = pcall(require, "resty.shield_decisions")
+    if ok_sd and shield_decisions and shield_decisions.start then
+        shield_decisions.start()
+    else
+        ngx.log(ngx.ERR, "failed to require resty.shield_decisions: ", tostring(shield_decisions))
+    end
 end
 
 return _M

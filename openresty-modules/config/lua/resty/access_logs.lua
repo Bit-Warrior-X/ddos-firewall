@@ -11,12 +11,12 @@ cjson.encode_escape_forward_slash(false)
 
 local _M = { _VERSION = "1.0.0" }
 
-local LOG_DIR = "/usr/local/share/dorian/athens/nginx/logs/access"
+local LOG_DIR = "/usr/local/share/dorian/logs/athens/access"
 local FILE_PREFIX = "access-"
 local FILE_SUFFIX = ".ndjson"
 local FILE_PATTERN = "^access%-(%d%d%d%d%-%d%d%-%d%dT%d%d)%.ndjson$"
 
-local RETENTION_SECONDS = 7 * 24 * 3600
+local RETENTION_SECONDS = 14 * 24 * 3600
 -- Files are removed one day after they leave the advertised retention window.
 local DELETE_AFTER_SECONDS = RETENTION_SECONDS + 24 * 3600
 local MAINTENANCE_PERIOD = 300

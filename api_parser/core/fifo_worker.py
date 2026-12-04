@@ -1,15 +1,19 @@
 # core/fifo_worker.py
-"""FIFO reader worker for processing firewall commands."""
+"""FIFO reader worker for processing firewall commands.
+
+Sparta reports arrive as AF_UNIX datagrams. The receive thread only parses
+and queues them; one writer thread stores them in the durable report spool
+(core.report_spool) in arrival order, and the spool worker delivers them to
+the panel. Nothing on this path waits for the panel.
+"""
 import os
 import threading
 import time
-import json
 import socket
-from queue import Queue, Full
-from typing import Dict, List
-from core.api_client import APIClient
+from queue import Queue, Full, Empty
+from typing import Dict, List, Optional
+from core import report_spool
 import config
-from utils.auth import get_token
 
 
 def parse_ttl_seconds(raw) -> int:
@@ -66,32 +70,13 @@ def parse_fifo_message(raw_data: str) -> List[Dict[str, str]]:
     
     return commands
 
-_cmd_queue = Queue(maxsize=20000)
-_critical_queue = Queue(maxsize=1000)
+_inbox = Queue(maxsize=50000)
 _dgram_drop_count = 0
 _critical_drop_count = 0
 _CRITICAL_COMMANDS = {"report_license", "report_protection", "report_attack"}
-_CRITICAL_ATTEMPTS = 5
-
-
-def _command_worker() -> None:
-    """Worker that handles high-volume commands off the receive path."""
-    while True:
-        cmd = _cmd_queue.get()
-        try:
-            process_command(cmd)
-        finally:
-            _cmd_queue.task_done()
-
-
-def _critical_worker() -> None:
-    """One worker so attack and protection reports are not queued behind block-IP posts."""
-    while True:
-        cmd = _critical_queue.get()
-        try:
-            process_command(cmd, reliable=True)
-        finally:
-            _critical_queue.task_done()
+_WRITE_BATCH = 500
+_WRITE_RETRIES = 30
+_CRITICAL_PUT_TIMEOUT = 5
 
 
 def _log_field(value) -> str:
@@ -99,46 +84,6 @@ def _log_field(value) -> str:
     if value is None:
         return ""
     return str(value)
-
-
-def _deliver_report(payload: Dict[str, str], reliable: bool) -> None:
-    """POST a report. Critical reports are retried when the panel is briefly unavailable."""
-    attempts = _CRITICAL_ATTEMPTS if reliable else 1
-    delay = 0.5
-    command = _log_field(payload.get("command"))
-    data = _log_field(payload.get("data") or payload.get("attack_type"))
-    req_id = _log_field(payload.get("req_id"))
-    for attempt in range(1, attempts + 1):
-        ok, retriable = APIClient.post_report_xdp(payload)
-        if ok:
-            if reliable:
-                print(
-                    "[API_PARSER] report_xdp delivered command="
-                    + command
-                    + " data="
-                    + data
-                    + " req_id="
-                    + req_id
-                    + " attempt="
-                    + str(attempt),
-                    flush=True,
-                )
-            return
-        if not reliable or not retriable or attempt == attempts:
-            print(
-                "[API_PARSER] report_xdp gave up command="
-                + command
-                + " data="
-                + data
-                + " req_id="
-                + req_id
-                + " attempt="
-                + str(attempt),
-                flush=True,
-            )
-            return
-        time.sleep(delay)
-        delay = min(delay * 2, 8)
 
 
 _OPTIONAL_ALERT_FIELDS = (
@@ -163,60 +108,89 @@ def _copy_optional_alert_fields(cmd: Dict[str, str], payload: Dict[str, str]) ->
             payload[key] = str(val)
 
 
-def process_command(cmd: Dict[str, str], reliable: bool = False) -> None:
-    """Processes a single command dictionary."""
-    print(f"[API_PARSER] Processing command: {cmd}")
-    token = get_token()
-    if not token:
-        print(f"[API_PARSER] No API token configured; skipping command: {cmd}")
-        return
-    try:
-        if cmd['command'] == 'report_license':
-            payload = {
-                'req_id': str(cmd.get('req_id', '')),
-                'time': str(cmd.get('time', 'unknown')),
-                'command': 'report_license',
-                'data': str(cmd.get('data', 'unknown')),
-                'token': token
-            }
-            _deliver_report(payload, reliable)
-        elif cmd['command'] == 'report_protection':
-            payload = {
-                'time': str(cmd.get('time', 'unknown')),
-                'command': 'report_protection',
-                'data': str(cmd.get('data', 'unknown')),
-                'req_id': str(cmd.get('req_id', '')),
-                'token': token
-            }
-            _copy_optional_alert_fields(cmd, payload)
-            _deliver_report(payload, reliable)
-        elif cmd['command'] == 'report_attack':
-            payload = {
-                'time': str(cmd.get('time', 'unknown')),
-                'command': 'report_attack',
-                'data': str(cmd.get('data', 'unknown')),
-                'req_id': str(cmd.get('req_id', '')),
-                'token': token
-            }
-            _copy_optional_alert_fields(cmd, payload)
-            _deliver_report(payload, reliable)
-        elif cmd['command'] == 'report_block_ip':
-            payload = {
-                'time': str(cmd.get('time', 'unknown')),
-                'command': 'report_block_ip',
-                'ip': str(cmd.get('ip', 'unknown')),
-                'ttl': str(parse_ttl_seconds(cmd.get('ttl'))),
-                'attack_type': str(cmd.get('attack_type', 'unknown')),
-                'req_id': str(cmd.get('req_id', '')),
-                'token': token
-            }
-            _copy_optional_alert_fields(cmd, payload)
-            _deliver_report(payload, reliable)
-            # L4 blocks stay in Sparta only — no Redis temporaryblacklist bridge to Athens.
-        else:
-            print(f"[API_PARSER] Unknown command: {cmd['command']}")
-    except Exception as e:
-        print(f"[API_PARSER] Error processing command {cmd}: {str(e)}")
+def build_report(cmd: Dict[str, str]) -> Optional[Dict[str, str]]:
+    """Sparta command -> /report_xdp payload (token is added by the spool at send time).
+
+    `time` is the event time from Sparta; when Sparta sent none, the time the
+    datagram was received.
+    """
+    command = cmd.get('command')
+    event_time = cmd.get('time') or _log_field(cmd.get('_received_at'))
+    if command == 'report_license':
+        return {
+            'req_id': str(cmd.get('req_id', '')),
+            'time': event_time,
+            'command': 'report_license',
+            'data': str(cmd.get('data', 'unknown')),
+        }
+    if command in ('report_protection', 'report_attack'):
+        payload = {
+            'time': event_time,
+            'command': command,
+            'data': str(cmd.get('data', 'unknown')),
+            'req_id': str(cmd.get('req_id', '')),
+        }
+        _copy_optional_alert_fields(cmd, payload)
+        return payload
+    if command == 'report_block_ip':
+        payload = {
+            'time': event_time,
+            'command': 'report_block_ip',
+            'ip': str(cmd.get('ip', 'unknown')),
+            'ttl': str(parse_ttl_seconds(cmd.get('ttl'))),
+            'attack_type': str(cmd.get('attack_type', 'unknown')),
+            'req_id': str(cmd.get('req_id', '')),
+        }
+        _copy_optional_alert_fields(cmd, payload)
+        # L4 blocks stay in Sparta only — no Redis temporaryblacklist bridge to Athens.
+        return payload
+    print(f"[API_PARSER] Unknown command: {command}")
+    return None
+
+
+def _store(payloads: List[Dict[str, str]]) -> None:
+    """Write one batch to the spool, retrying while the disk is unavailable."""
+    for attempt in range(1, _WRITE_RETRIES + 1):
+        try:
+            report_spool.get_spool().enqueue_many(report_spool.ENDPOINT_XDP, payloads)
+            return
+        except Exception as e:
+            print(
+                "[API_PARSER] spool write failed events="
+                + str(len(payloads))
+                + " attempt="
+                + str(attempt)
+                + " error="
+                + str(e),
+                flush=True,
+            )
+            time.sleep(1)
+    for payload in payloads:
+        print(f"[API_PARSER] ERROR report lost (spool unwritable): {payload}", flush=True)
+
+
+def _spool_writer() -> None:
+    """Single writer so the spool keeps Sparta's arrival order."""
+    while True:
+        cmds = [_inbox.get()]
+        while len(cmds) < _WRITE_BATCH:
+            try:
+                cmds.append(_inbox.get_nowait())
+            except Empty:
+                break
+        payloads = []
+        for cmd in cmds:
+            print(f"[API_PARSER] Processing command: {cmd}")
+            try:
+                payload = build_report(cmd)
+            except Exception as e:
+                print(f"[API_PARSER] Error processing command {cmd}: {str(e)}")
+                continue
+            if payload is not None:
+                payloads.append(payload)
+        if payloads:
+            _store(payloads)
+
 
 def fifo_reader_thread():
     """AF_UNIX datagram listener for firewall commands."""
@@ -241,29 +215,30 @@ def fifo_reader_thread():
             time.sleep(5)
     print(f"[API_PARSER] AF_UNIX DGRAM listening at {config.UNIX_DGRAM_PATH}")
 
-    threading.Thread(target=_critical_worker, daemon=True).start()
-    worker_count = 4
-    for _ in range(worker_count):
-        threading.Thread(target=_command_worker, daemon=True).start()
+    threading.Thread(target=_spool_writer, daemon=True, name="report_spool_writer").start()
 
     while True:
         try:
             raw_bytes = sock.recv(65535)
             if not raw_bytes:
                 continue
+            received_at = str(int(time.time()))
             raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if not raw:
                 continue
             for cmd in parse_fifo_message(raw):
+                cmd["_received_at"] = received_at
                 critical = cmd.get("command") in _CRITICAL_COMMANDS
-                queue = _critical_queue if critical else _cmd_queue
                 try:
-                    queue.put_nowait(cmd)
+                    if critical:
+                        _inbox.put(cmd, timeout=_CRITICAL_PUT_TIMEOUT)
+                    else:
+                        _inbox.put_nowait(cmd)
                 except Full:
                     if critical:
                         _critical_drop_count += 1
                         print(
-                            "[API_PARSER] Critical command queue full, dropping command="
+                            "[API_PARSER] ERROR command inbox full, dropping command="
                             + _log_field(cmd.get("command"))
                             + " data="
                             + _log_field(cmd.get("data"))
@@ -286,4 +261,3 @@ def start_fifo_listener():
     thread = threading.Thread(target=fifo_reader_thread, daemon=True)
     thread.start()
     return thread
-
