@@ -380,7 +380,7 @@ static __always_inline void count_psh_ack_filtered(void)
     __u32 key = 0;
     __u64 *cnt = bpf_map_lookup_elem(&global_psh_ack_filtered, &key);
     if (cnt)
-        __sync_fetch_and_add(cnt, 1);
+        (*cnt)++;  /* PERCPU: no atomic needed */
 }
 
 static __always_inline __u8 is_geo_allowed(__u32 ip)
@@ -1828,12 +1828,14 @@ int xdp_main(struct xdp_md *ctx) {
                             return XDP_DROP;
                         }
                     }
-                } else if (have_tcp && l4 && (void *)((struct tcphdr *)l4 + 1) <= data_end) {
-                    /* Still observe flows outside DATA attack for baselines. */
+                } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
+                           (void *)((struct tcphdr *)l4 + 1) <= data_end) {
+                    /* Keep DATA flow windows warm for the per-flow limit. Only DATA is
+                     * observed: `flows` is consumed solely by that limit, and inserting
+                     * every SYN/ACK into the 1M-entry LRU was pure overhead. */
                     struct tcphdr *tcph_fl = l4;
-                    __u16 plen = (dclass == DET_CLASS_DATA) ?
-                                 tcp_payload_bytes(iph, tcph_fl) : 0;
-                    flow_observe_and_limit(iph, tcph_fl, now, packet_size, plen, 0, 0);
+                    flow_observe_and_limit(iph, tcph_fl, now, packet_size,
+                                           tcp_payload_bytes(iph, tcph_fl), 0, 0);
                 }
                 if (mode >= MODE_DST_CAP &&
                     dst_cap_over(dst_ip, dclass, now, lim->dst_pps)) {
@@ -1842,12 +1844,13 @@ int xdp_main(struct xdp_md *ctx) {
                     return XDP_DROP;
                 }
             }
-        } else if (have_tcp && l4 && (void *)((struct tcphdr *)l4 + 1) <= data_end) {
-            /* Observe flows even when not in Attack (for learning / labels). */
+        } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
+                   (void *)((struct tcphdr *)l4 + 1) <= data_end) {
+            /* Observe DATA flows when not in Attack (only the per-flow DATA limit reads
+             * `flows`), so windows are populated once mitigation turns on. */
             struct tcphdr *tcph_fl = l4;
-            __u16 plen = (dclass == DET_CLASS_DATA) ?
-                         tcp_payload_bytes(iph, tcph_fl) : 0;
-            flow_observe_and_limit(iph, tcph_fl, now, packet_size, plen, 0, 0);
+            flow_observe_and_limit(iph, tcph_fl, now, packet_size,
+                                   tcp_payload_bytes(iph, tcph_fl), 0, 0);
         }
     }
 
@@ -2065,13 +2068,13 @@ int xdp_parse_syn(struct xdp_md *ctx) {
 
     /* ---- If SYN protection is disabled, pass everything ---- */
     if (config->valid == 0) {
-        __sync_fetch_and_add(pkt_cnt, 1);
+        (*pkt_cnt)++;  /* PERCPU: no atomic needed */
         return XDP_PASS;
     }
 
     /* ---- FAST PATH 1: IP has existing established connections ---- */
     if (is_tcp_established(src_ip, tcp->source)) {
-        __sync_fetch_and_add(pkt_cnt, 1);
+        (*pkt_cnt)++;  /* PERCPU: no atomic needed */
         return XDP_PASS;
     }
 
@@ -2079,7 +2082,7 @@ int xdp_parse_syn(struct xdp_md *ctx) {
      * Count every SYN from sources not in the established fast-path toward global PPS.
      * Must run before any XDP_DROP / XDP_TX so userspace sees flood volume.
      */
-    __sync_fetch_and_add(pkt_cnt, 1);
+    (*pkt_cnt)++;  /* PERCPU: no atomic needed */
 
     volatile struct global_attack_stats *g_atk = &global_fw_config.g_attack_stats;
     volatile struct global_config *gcfg = &global_fw_config.g_config;
@@ -2203,7 +2206,9 @@ int xdp_parse_syn(struct xdp_md *ctx) {
  *  Macro: generic flood handler body (ACK, RST, ICMP, UDP, GRE share identical logic)
  *  This avoids 500+ lines of copy-paste per handler. Each handler just declares maps + calls this.
  *============================================================================================================*/
-#define COUNT_PKT_ON  __sync_fetch_and_add(pkt_cnt, 1);
+/* Peacetime [NORMAL] per-source metrics: admit a new source on 1 of (mask+1) packets. */
+#define NORMAL_METRICS_SAMPLE_MASK 63
+#define COUNT_PKT_ON  (*pkt_cnt)++;  /* PERCPU: no atomic needed */
 #define COUNT_PKT_OFF do { } while (0);
 
 /* ALLOW_BLACKLIST: 1 = blacklist + report_block_ip to backend (all flood classes).
@@ -2253,10 +2258,13 @@ int FUNC_NAME(struct xdp_md *ctx) {                                             
             struct fixed_ip_event fe = {0};                                                   \
             fe.srcip = src_ip; fe.fixed_type = RING_TYPE;                                     \
             fe.duration = td; fe.pkt_count = fixed_stats->count; fe.over_fixed = 0;           \
-            bpf_ringbuf_output(&fixed_ip_ring_buf_events, &fe, sizeof(fe), 0);               \
+            /* [NORMAL] stats are informational: no wakeup, consumer polls w/ timeout */     \
+            bpf_ringbuf_output(&fixed_ip_ring_buf_events, &fe, sizeof(fe), BPF_RB_NO_WAKEUP); \
             fixed_stats->count = 1; fixed_stats->last_ts = now;                               \
         } else { fixed_stats->count += 1; }                                                   \
-    } else {                                                                                  \
+    } else if ((bpf_get_prandom_u32() & NORMAL_METRICS_SAMPLE_MASK) == 0) {                   \
+        /* Sampled admission: only ~1/64 untracked packets insert into the LRU, so          \
+         * one-off/spoofed sources no longer churn it. Once tracked, counts are exact. */     \
         struct flood_stats ns = {0}; ns.count = 1; ns.last_ts = now;                          \
         bpf_map_update_elem(&FIXED_METRICS_MAP, &src_ip, &ns, BPF_ANY);                      \
     }                                                                                         \
@@ -2546,11 +2554,11 @@ int xdp_parse_psh_ack(struct xdp_md *ctx)
         if (klass == PSH_LEN_CLASS_HANDSHAKE) {
             __u64 *hc = bpf_map_lookup_elem(&global_handshake_pkt_counter, &ck);
             if (hc)
-                __sync_fetch_and_add(hc, 1);
+                (*hc)++;  /* PERCPU: no atomic needed */
         } else if (klass == PSH_LEN_CLASS_STOMP) {
             __u64 *sc = bpf_map_lookup_elem(&global_stomp_pkt_counter, &ck);
             if (sc)
-                __sync_fetch_and_add(sc, 1);
+                (*sc)++;  /* PERCPU: no atomic needed */
         }
     }
 
@@ -2691,7 +2699,7 @@ int xdp_parse_tcp_socket(struct xdp_md *ctx) {
 
     volatile struct socket_config *config = &global_fw_config.g_socket_config;
     if (config->valid == 0) {
-        __sync_fetch_and_add(pkt_cnt, 1);
+        (*pkt_cnt)++;  /* PERCPU: no atomic needed */
         return XDP_PASS;
     }
 
@@ -2703,7 +2711,7 @@ int xdp_parse_tcp_socket(struct xdp_md *ctx) {
     if (tcp->ack) flags |= 0x10;
     if (tcp->urg) flags |= 0x20;
 
-    __sync_fetch_and_add(pkt_cnt, 1);
+    (*pkt_cnt)++;  /* PERCPU: no atomic needed */
 
     /* NULL / XMAS — drop immediately; still count toward fixed window below. */
     __u8 null_xmas = (flags == 0x00 || flags == 0x29 || flags == 0x39);

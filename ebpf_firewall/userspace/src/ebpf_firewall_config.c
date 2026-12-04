@@ -883,6 +883,18 @@ static int load_config_locked(struct bpf_object *obj) {
                 continue;
             }
 
+            if (strcmp(key, "log_level") == 0) {
+                int lvl = log_level_parse(str_value);
+                if (lvl > 0) {
+                    g_log_level = lvl;
+                    LOG_I("Loaded config: %s = %s\n", key, log_level_name(lvl));
+                } else {
+                    LOG_W("Invalid log_level '%s' (use error|warning|notice|info|debug)\n",
+                          str_value);
+                }
+                continue;
+            }
+
             if (strcmp(key, "dev") == 0) {
                 strncpy(ifname, str_value, IFNAMSIZ);
                 LOG_I("Loaded config: %s = %s\n", key, ifname);

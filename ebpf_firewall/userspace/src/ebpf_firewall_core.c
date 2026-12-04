@@ -1497,7 +1497,9 @@ static void * fixed_ip_ringbuf_poll_worker(void * arg)
     }
     // Wait until terminated.
     while (!exiting) {
-        err = ring_buffer__poll(fixed_ip_ringbuf, -1 /* block */);
+        /* Kernel posts [NORMAL] records with BPF_RB_NO_WAKEUP, which can also suppress the
+         * adaptive wakeup of a following record; a bounded timeout drains both (<=100ms). */
+        err = ring_buffer__poll(fixed_ip_ringbuf, 100 /* ms */);
         if (err == -EINTR) {
             err = 0;
             break;
@@ -2266,11 +2268,25 @@ int clear_batch_map(int map_fd)
     }
 
     /* --- allocate buffers ------------------------------------------------ */
+    /* Per-CPU maps return round_up(value_size, 8) * nr_cpus bytes per entry;
+     * sizing for a single value overflows the heap on batch lookup. */
+    size_t vsz = info.value_size;
+    if (info.type == BPF_MAP_TYPE_PERCPU_HASH ||
+        info.type == BPF_MAP_TYPE_LRU_PERCPU_HASH ||
+        info.type == BPF_MAP_TYPE_PERCPU_ARRAY) {
+        int ncpu = libbpf_num_possible_cpus();
+        if (ncpu < 1) {
+            LOG_E("clear_map: libbpf_num_possible_cpus failed\n");
+            return -1;
+        }
+        vsz = ((vsz + 7) & ~(size_t)7) * (size_t)ncpu;
+    }
+
     void *keys   = calloc(BATCH_SZ, info.key_size);
-    void *values = info.value_size ? calloc(BATCH_SZ, info.value_size) : NULL;
+    void *values = vsz ? calloc(BATCH_SZ, vsz) : NULL;
     void *next_key = malloc(info.key_size);          /* out_batch scratch */
 
-    if (!keys || (info.value_size && !values) || !next_key) {
+    if (!keys || (vsz && !values) || !next_key) {
         LOG_E( "clear_map: out of memory\n");
         goto error;
     }

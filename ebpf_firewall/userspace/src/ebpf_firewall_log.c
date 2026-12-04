@@ -20,6 +20,44 @@ static long long block_ttl_sec(void)
     return (long long)(global_fw_config.g_config.black_ip_duration / ONE_SECOND_NS);
 }
 
+/* See ebpf_firewall_log.h. Default INFO: LOG_D is dropped before formatting. */
+int g_log_level = LOG_LEVEL_INFO;
+
+int log_level_parse(const char *s)
+{
+    if (!s || !*s)
+        return -1;
+    if (strcasecmp(s, "error") == 0 || strcasecmp(s, "err") == 0) return LOG_LEVEL_ERROR;
+    if (strcasecmp(s, "warning") == 0 || strcasecmp(s, "warn") == 0) return LOG_LEVEL_WARNING;
+    if (strcasecmp(s, "notice") == 0) return LOG_LEVEL_NOTICE;
+    if (strcasecmp(s, "info") == 0) return LOG_LEVEL_INFO;
+    if (strcasecmp(s, "debug") == 0) return LOG_LEVEL_DEBUG;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end != s && *end == '\0' && v >= LOG_LEVEL_ERROR && v <= LOG_LEVEL_DEBUG)
+        return (int)v;
+    return -1;
+}
+
+const char *log_level_name(int lvl)
+{
+    switch (lvl) {
+    case LOG_LEVEL_ERROR:   return "error";
+    case LOG_LEVEL_WARNING: return "warning";
+    case LOG_LEVEL_NOTICE:  return "notice";
+    case LOG_LEVEL_INFO:    return "info";
+    case LOG_LEVEL_DEBUG:   return "debug";
+    default:                return "?";
+    }
+}
+
+/* File flush policy: WARNING and above (ids 1..5) flush immediately; other lines
+ * are block-buffered and flushed at most once per second (next log line after
+ * the second elapses; the per-second stats line keeps this ticking). */
+#define LOG_FLUSH_URGENT_MAX_ID 5
+static time_t main_log_last_flush;
+static time_t attack_log_last_flush;
+
 static pthread_mutex_t main_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char main_log_dir[512] = "/usr/local/share/dorian/logs/sparta";
 static char main_log_prefix[64] = "sparta";
@@ -149,10 +187,24 @@ void set_main_log_path(const char *path)
     pthread_mutex_unlock(&main_log_mu);
 }
 
+static void ensure_main_log_at(const struct tm *tm_info);
+
 void ensure_main_log(void)
 {
-    time_t now;
+    time_t now = time(NULL);
     struct tm tm_info;
+
+    if (main_log_disabled || !main_log_dir[0])
+        return;
+    if (!localtime_r(&now, &tm_info))
+        return;
+    ensure_main_log_at(&tm_info);
+}
+
+/* Rotate/open the hourly file for an already-computed local time (func_print
+ * reuses its timestamp instead of a second localtime_r per line). */
+static void ensure_main_log_at(const struct tm *tm_info)
+{
     char hour_key[20];
     char path[768];
     char linkpath[768];
@@ -161,11 +213,8 @@ void ensure_main_log(void)
     if (main_log_disabled || !main_log_dir[0])
         return;
 
-    now = time(NULL);
-    if (!localtime_r(&now, &tm_info))
-        return;
     /* Readable hourly stamp: 20261026-17 */
-    if (strftime(hour_key, sizeof(hour_key), "%Y%m%d-%H", &tm_info) == 0)
+    if (strftime(hour_key, sizeof(hour_key), "%Y%m%d-%H", tm_info) == 0)
         return;
 
     pthread_mutex_lock(&main_log_mu);
@@ -372,6 +421,10 @@ void attack_log_close(const char *classes)
 
 void func_print(int id, const char* fmt, ...)
 {
+    /* Direct callers bypass the LOG_* macro gate; filter here too. */
+    if (!LOG_ON(id))
+        return;
+
     va_list args;
     va_start (args, fmt);
     
@@ -424,34 +477,38 @@ void func_print(int id, const char* fmt, ...)
 
     // Print to stdout (screen / journald)
     va_list args_copy;
-    va_list args_attack;
     va_copy(args_copy, args);
-    va_copy(args_attack, args);
     vprintf(output_fmt, args);
     va_end(args);
 
+    /* Format the plain (no ANSI) line once; reused for both log files. */
+    vsnprintf(buffer, sizeof(buffer), plain_fmt, args_copy);
+    va_end(args_copy);
+    strip_ansi(buffer);
+    int urgent = (id >= 1 && id <= LOG_FLUSH_URGENT_MAX_ID);
+
     // Hourly file under logs/sparta (plain text, no ANSI)
-    ensure_main_log();
+    ensure_main_log_at(timeInfo);
     pthread_mutex_lock(&main_log_mu);
     if (log_file) {
-        vsnprintf(buffer, sizeof(buffer), plain_fmt, args_copy);
-        strip_ansi(buffer);
-        fprintf(log_file, "%s", buffer);
-        fflush(log_file);
+        fputs(buffer, log_file);
+        if (urgent || currentTime != main_log_last_flush) {
+            fflush(log_file);
+            main_log_last_flush = currentTime;
+        }
     }
     pthread_mutex_unlock(&main_log_mu);
-    va_end(args_copy);
 
     /* Mirror into the active per-attack archive (plain text, no ANSI). */
     pthread_mutex_lock(&attack_log_mu);
     if (attack_log_file) {
-        vsnprintf(buffer, sizeof(buffer), plain_fmt, args_attack);
-        strip_ansi(buffer);
-        fprintf(attack_log_file, "%s", buffer);
-        fflush(attack_log_file);
+        fputs(buffer, attack_log_file);
+        if (urgent || currentTime != attack_log_last_flush) {
+            fflush(attack_log_file);
+            attack_log_last_flush = currentTime;
+        }
     }
     pthread_mutex_unlock(&attack_log_mu);
-    va_end(args_attack);
 }
 
 

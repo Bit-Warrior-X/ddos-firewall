@@ -42,6 +42,12 @@ static struct shadow_cell host_cells[DET_CLASS_EXCLUSIVE_MAX];
 /* 1 while any host class was in Attack at the previous sample. */
 static int shadow_episode_open;
 static struct shadow_dst_entry dst_table[SHADOW_DST_SLOTS];
+/* CLOCK_MONOTONIC ns of each slot's prev_pkts sample (parallel to dst_table so the
+ * shared struct layout is unchanged). Rates are delta / elapsed, because a slot is
+ * revisited only every N ticks once det_counters holds > SHADOW_WALK_BUDGET keys. */
+static __u64 dst_prev_ns[SHADOW_DST_SLOTS];
+/* Max slots probed from the home bucket; full table → evict oldest in this window. */
+#define SHADOW_DST_PROBE_MAX 32
 static __u64 sample_index = 0;
 static time_t learning_start = 0;
 /* Panel alert gate: wait for sustained Attack before attack_start. */
@@ -492,7 +498,10 @@ static struct shadow_dst_entry *dst_lookup_or_insert(__u32 dst, __u8 class)
     int oldest = -1;
     __u64 oldest_seen = UINT64_MAX;
 
-    for (unsigned i = 0; i < SHADOW_DST_SLOTS; i++) {
+    /* Bounded probe: entries only ever live within PROBE_MAX of their home slot
+     * (slots are never freed, only replaced in place), so a miss costs <= 32 probes
+     * instead of a full-table scan, and in-place eviction cannot break a chain. */
+    for (unsigned i = 0; i < SHADOW_DST_PROBE_MAX; i++) {
         unsigned idx = (h + i) % SHADOW_DST_SLOTS;
         struct shadow_dst_entry *e = &dst_table[idx];
         if (!e->used) {
@@ -1097,6 +1106,32 @@ static __u64 sum_det_val_percpu(const void *raw, size_t stride, int nr)
     return pkts;
 }
 
+/* One det_counters entry → per-{dst,class} cell. cur = packets summed over CPUs. */
+static void shadow_dst_sample(const struct det_key *k, __u64 cur, __u64 now_ns)
+{
+    if (k->class >= DET_CLASS_EXCLUSIVE_MAX)
+        return; /* skip label overlays */
+    struct shadow_dst_entry *e = dst_lookup_or_insert(k->dst, k->class);
+    if (!e)
+        return;
+    size_t slot = (size_t)(e - dst_table);
+    e->last_seen = sample_index;
+
+    if (e->cell.have_prev) {
+        __u64 delta = (cur >= e->cell.prev_pkts) ? (cur - e->cell.prev_pkts) : cur;
+        __u64 elapsed = now_ns - dst_prev_ns[slot];
+        if (elapsed < 100000000ULL) /* never extrapolate from < 100ms */
+            elapsed = 100000000ULL;
+        __u64 rate = (__u64)((double)delta * 1e9 / (double)elapsed + 0.5);
+        shadow_update_ewma(&e->cell, rate, k->class);
+        shadow_step_lifecycle(&e->cell, rate, k->class, k->dst, 0, 0);
+    } else {
+        e->cell.have_prev = 1;
+    }
+    e->cell.prev_pkts = cur;
+    dst_prev_ns[slot] = now_ns;
+}
+
 static void *shadow_worker(void *arg)
 {
     struct bpf_object *obj = arg;
@@ -1132,6 +1167,12 @@ static void *shadow_worker(void *arg)
     void *inv_raw = calloc((size_t)nr, inv_stride);
     if (!raw)
         return NULL;
+    /* Batch walk buffers: per-CPU values are stride * nr per entry. */
+    struct det_key *bkeys = calloc(SHADOW_WALK_BUDGET, sizeof(*bkeys));
+    void *bvals = calloc((size_t)SHADOW_WALK_BUDGET, stride * (size_t)nr);
+    int use_batch = (bkeys && bvals);
+    __u32 batch_tok = 0;
+    int batch_has_tok = 0;
 
     /* learning_days=0 → 60s quick warm-up (not a 7-day wait). */
     __u64 learning_secs = shadow_cfg.learning_days == 0
@@ -1282,7 +1323,45 @@ static void *shadow_worker(void *arg)
                 tracked++;
 
         int walked = 0;
-        while (walked < SHADOW_WALK_BUDGET) {
+        while (use_batch && walked < SHADOW_WALK_BUDGET) {
+            __u32 cnt = (__u32)(SHADOW_WALK_BUDGET - walked);
+            __u32 out_tok = 0;
+            DECLARE_LIBBPF_OPTS(bpf_map_batch_opts, bopts);
+            int err = bpf_map_lookup_batch(det_map_fd,
+                                           batch_has_tok ? &batch_tok : NULL,
+                                           &out_tok, bkeys, bvals, &cnt, &bopts);
+            int eno = err ? (err < 0 ? -err : errno) : 0;
+            if (err && eno != ENOENT) {
+                if (eno == ENOSPC && walked > 0)
+                    break; /* next bucket > remaining budget: resume next tick */
+                if (eno == ENOSPC) {
+                    batch_has_tok = 0; /* oversized bucket; restart next tick */
+                    break;
+                }
+                LOG_W("SHADOW: det_counters batch lookup failed (%d), "
+                      "falling back to per-key walk\n", -eno);
+                use_batch = 0;
+                batch_has_tok = 0;
+                break;
+            }
+            __u64 now_ns = shadow_mono_ns();
+            size_t vstride = stride * (size_t)nr;
+            for (__u32 i = 0; i < cnt; i++) {
+                __u64 cur = sum_det_val_percpu((char *)bvals + (size_t)i * vstride,
+                                               stride, nr);
+                shadow_dst_sample(&bkeys[i], cur, now_ns);
+            }
+            walked += (int)cnt;
+            if (eno == ENOENT) { /* reached end of map: restart next tick */
+                batch_has_tok = 0;
+                break;
+            }
+            batch_tok = out_tok;
+            batch_has_tok = 1;
+            if (cnt == 0)
+                break;
+        }
+        while (!use_batch && walked < SHADOW_WALK_BUDGET) {
             struct det_key next = {0};
             int err;
             if (!walk_has_key)
@@ -1302,22 +1381,8 @@ static void *shadow_worker(void *arg)
 
             if (bpf_map_lookup_elem(det_map_fd, &next, raw) != 0)
                 continue;
-            __u64 cur = sum_det_val_percpu(raw, stride, nr);
-
-            struct shadow_dst_entry *e = dst_lookup_or_insert(next.dst, next.class);
-            if (!e)
-                continue;
-            e->last_seen = sample_index;
-
-            __u64 rate = 0;
-            if (e->cell.have_prev) {
-                rate = (cur >= e->cell.prev_pkts) ? (cur - e->cell.prev_pkts) : cur;
-                shadow_update_ewma(&e->cell, rate, next.class);
-                shadow_step_lifecycle(&e->cell, rate, next.class, next.dst, 0, 0);
-            } else {
-                e->cell.have_prev = 1;
-            }
-            e->cell.prev_pkts = cur;
+            shadow_dst_sample(&next, sum_det_val_percpu(raw, stride, nr),
+                              shadow_mono_ns());
         }
 
         /* Phase 4–5: publish per-dst modes + Incident. */
@@ -1502,6 +1567,8 @@ static void *shadow_worker(void *arg)
 
     free(raw);
     free(inv_raw);
+    free(bkeys);
+    free(bvals);
     LOG_I("SHADOW control loop stopped\n");
     return NULL;
 }
@@ -1513,6 +1580,7 @@ int start_shadow_control_loop(struct bpf_object *obj)
     shadow_stop = 0;
     memset(host_cells, 0, sizeof(host_cells));
     memset(dst_table, 0, sizeof(dst_table));
+    memset(dst_prev_ns, 0, sizeof(dst_prev_ns));
     memset(&global_shadow_summary, 0, sizeof(global_shadow_summary));
     sample_index = 0;
 

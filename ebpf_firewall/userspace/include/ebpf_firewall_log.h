@@ -7,6 +7,21 @@
 
 void func_print(int id, const char* fmt, ...);
 
+/* Log threshold: ids 1..8 = EMERGE..DEBUG (LOG_T periodic stats rank as INFO).
+ * Lines above the threshold are dropped before argument formatting.
+ * Default 7 (INFO): LOG_D is off unless firewall.config sets log_level = debug. */
+#define LOG_LEVEL_ERROR   4
+#define LOG_LEVEL_WARNING 5
+#define LOG_LEVEL_NOTICE  6
+#define LOG_LEVEL_INFO    7
+#define LOG_LEVEL_DEBUG   8
+extern int g_log_level;
+#define LOG_RANK(id) ((id) == 9 ? LOG_LEVEL_INFO : (id))
+#define LOG_ON(id)   (LOG_RANK(id) <= g_log_level)
+/* Parse "error|warning|notice|info|debug" or 4..8; returns -1 if invalid. */
+int log_level_parse(const char *s);
+const char *log_level_name(int lvl);
+
 #define ANSI_COLOR_FG_BLACK        "\x1b[0;30m"
 #define ANSI_COLOR_FG_RED          "\x1b[0;31m"
 #define ANSI_COLOR_FG_GREEN        "\x1b[0;32m"
@@ -53,25 +68,25 @@ void func_print(int id, const char* fmt, ...);
 #endif
 
 #if defined(COLOR_IS_ON)
-#  define LOG_G(x, args...) func_print(1, "EMERGE  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_A(x, args...) func_print(2, "ALERT   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_C(x, args...) func_print(3, "CRITIC  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_E(x, args...) func_print(4, "ERROR   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_W(x, args...) func_print(5, "WARNING %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_N(x, args...) func_print(6, "NOTICE  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_I(x, args...) func_print(7, "INFO    %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_D(x, args...) func_print(8, "DEBUG   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_T(x, args...) func_print(9, ""x""ANSI_COLOR_RESET, ##args)
+#  define LOG_G(x, args...) (LOG_ON(1) ? func_print(1, "EMERGE  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_A(x, args...) (LOG_ON(2) ? func_print(2, "ALERT   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_C(x, args...) (LOG_ON(3) ? func_print(3, "CRITIC  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_E(x, args...) (LOG_ON(4) ? func_print(4, "ERROR   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_W(x, args...) (LOG_ON(5) ? func_print(5, "WARNING %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_N(x, args...) (LOG_ON(6) ? func_print(6, "NOTICE  %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_I(x, args...) (LOG_ON(7) ? func_print(7, "INFO    %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_D(x, args...) (LOG_ON(8) ? func_print(8, "DEBUG   %-*.*s:%04u   "x""ANSI_COLOR_RESET, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_T(x, args...) (LOG_ON(9) ? func_print(9, ""x""ANSI_COLOR_RESET, ##args) : (void)0)
 #else
-#  define LOG_G(x, args...) func_print(1, "EMERGE  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_A(x, args...) func_print(2, "ALERT   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_C(x, args...) func_print(3, "CRITIC  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_E(x, args...) func_print(4, "ERROR   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_W(x, args...) func_print(5, "WARNING %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_N(x, args...) func_print(6, "NOTICE  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_I(x, args...) func_print(7, "INFO    %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_D(x, args...) func_print(8, "DEBUG   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args)
-#  define LOG_T(x, args...) func_print(9, ""x, ##args)
+#  define LOG_G(x, args...) (LOG_ON(1) ? func_print(1, "EMERGE  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_A(x, args...) (LOG_ON(2) ? func_print(2, "ALERT   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_C(x, args...) (LOG_ON(3) ? func_print(3, "CRITIC  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_E(x, args...) (LOG_ON(4) ? func_print(4, "ERROR   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_W(x, args...) (LOG_ON(5) ? func_print(5, "WARNING %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_N(x, args...) (LOG_ON(6) ? func_print(6, "NOTICE  %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_I(x, args...) (LOG_ON(7) ? func_print(7, "INFO    %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_D(x, args...) (LOG_ON(8) ? func_print(8, "DEBUG   %-*.*s:%04u   "x, 30, 80, __FILE__, __LINE__, ##args) : (void)0)
+#  define LOG_T(x, args...) (LOG_ON(9) ? func_print(9, ""x, ##args) : (void)0)
 #endif
 
 extern __thread __u64 fw_event_ttl_sec;
