@@ -256,6 +256,10 @@ typedef struct comparative_expression_s
     char                               *name_str;
     char                               *exp_str;
     ngx_int_t                           exp_value;
+    /* Operator_regex: exp_str compiled once into the per-worker rule copy's
+     * pool (ngx_regex_t *). NULL in the shared zone and whenever precompile
+     * failed; compare_regex_node() then compiles per request as before. */
+    void                               *regex;
 } comparative_expression_t;
 
 typedef enum {

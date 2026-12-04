@@ -154,7 +154,7 @@ local function nettype_of(ip, asn)
         return "vpn"
     end
     if low:find("hosting", 1, true) or low:find("cloud", 1, true)
-        or low:find("data.?center", 1, true) or low:find("colo", 1, true)
+        or low:find("data.?center") or low:find("colo", 1, true)
         or low:find("amazon", 1, true) or low:find("google", 1, true)
         or low:find("digitalocean", 1, true) or low:find("ovh", 1, true)
         or low:find("hetzner", 1, true) or low:find("microsoft", 1, true) then
@@ -749,7 +749,8 @@ function _M.run(site_id, opts)
                 smart_score_and_maybe_ban(site_id, ip, settings, { ua_churn = true })
             end
         end
-        if ua ~= "" then
+        -- Skip the shared-dict write when the UA is unchanged (common case).
+        if ua ~= "" and prev ~= ua then
             d:set(ua_key, ua, 600)
         end
     end

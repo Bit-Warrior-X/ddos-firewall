@@ -9,7 +9,9 @@
 --   passed       everything else (let through to the site)
 -- Detection vectors: flood (all requests), blocked, rapid_reset, malformed.
 -- passed is tracked for reporting (totals, peaks, timeline, top lists, sites).
--- Worker 0 evaluates them once per second against a learned per-vector
+-- Per-second counters are summed per worker and written to shm just after each
+-- second edge (resty.counter_buffer), so worker 0 evaluates second now-2
+-- (DETECT_LAG) once per second against a learned per-vector
 -- baseline: enter = max(floor, mean + 6*sigma, 3*mean), exit = max(1.5*mean,
 -- enter/2). A vector enters ATTACK after attack_confirm_seconds at/above enter
 -- (immediately on a 3x surge) and leaves after attack_exit_seconds below exit
@@ -25,6 +27,7 @@
 
 local ngx = ngx
 local cjson = require "cjson.safe"
+local counter_buffer = require "resty.counter_buffer"
 
 local _M = { _VERSION = "1.0.0" }
 
@@ -54,6 +57,12 @@ local RECENT_MAX = 200
 local ESC_PRE_WINDOW = 60
 local DETAIL_KEYS_MAX = 300000
 local CATCH_UP_MAX = 5
+-- Seconds the detector stays behind the clock: second s is complete in shm
+-- once every worker's buffer flush at s+1+0.05 has run.
+local DETECT_LAG = 2
+
+-- s:<vector>:<sec> request counters (record()); buffered per worker.
+local sec_counters = counter_buffer.new(SHM, COUNTER_TTL)
 
 -- ---------------------------------------------------------------------------
 -- Request path (all workers)
@@ -177,13 +186,14 @@ function _M.record()
     local suffix = ":" .. ngx.time()
     local status = ngx.var.status or "0"
 
-    dict:incr("s:flood" .. suffix, 1, 0, COUNTER_TTL)
+    -- Only the worker-0 detector reads these (DETECT_LAG behind), so buffering is safe.
+    sec_counters:incr("s:flood" .. suffix, 1)
     local cls = classify(status)
-    dict:incr("s:" .. cls .. suffix, 1, 0, COUNTER_TTL)
+    sec_counters:incr("s:" .. cls .. suffix, 1)
     local code = tonumber(status) or 0
     local is_error = code >= 500 and code < 600
     if is_error then
-        dict:incr("s:err" .. suffix, 1, 0, COUNTER_TTL)
+        sec_counters:incr("s:err" .. suffix, 1)
     end
 
     local active, sample = flags(dict)
@@ -758,7 +768,7 @@ local function tick(premature)
     S = S or load_state(dict)
 
     local now = ngx.time()
-    local last = now - 1
+    local last = now - DETECT_LAG
     if S.last_sec and last <= S.last_sec then
         return
     end
@@ -806,8 +816,9 @@ local function safe_tick(premature)
     end
 end
 
---- init_worker: worker 0 runs the detector.
+--- init_worker: every worker flushes its per-second counters; worker 0 runs the detector.
 function _M.start()
+    counter_buffer.start()
     if ngx.worker.id() ~= 0 then
         return
     end

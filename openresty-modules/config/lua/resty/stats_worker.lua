@@ -4,7 +4,7 @@ local request_stats = require "resty.request_stats"
 local _M = { _VERSION = "1.3.0" }
 
 local FIREWALL_CONFIG_PATH = "/usr/local/share/dorian/sparta/firewall.config"
-local STATS_INTERVAL = 60
+local STATS_INTERVAL = request_stats.STATS_INTERVAL
 local LATENCY_BUCKETS = request_stats.LATENCY_BUCKETS
 
 local function valid_dev_name(dev)
@@ -919,6 +919,10 @@ local function collect_stats()
         ngx.log(ngx.WARN, "NIC stats unavailable: ", reason)
     end
 
+    -- Other workers flushed their buffered counters at edge + 0.05s; add ours.
+    request_stats.flush()
+    -- Per-IP seen / cardinality markers live in stats_seen, so this walk only
+    -- covers counters (acl_access still writes its seen_*blocked* markers here).
     local keys = stats_cache:get_keys(0)
 
     local stats = finalize_l7_row(collect_server_counters(stats_cache, keys), interval)
@@ -1064,6 +1068,8 @@ function _M.start()
     if stats_cache then
         stats_cache:set("STATS_INTERVAL", STATS_INTERVAL)
     end
+    -- Per-worker flush timer for request_stats' buffered counters.
+    request_stats.start()
     seed_nic_baseline()
     schedule_collect()
 end

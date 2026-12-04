@@ -69,10 +69,13 @@ local function get_redis(timeout)
         site_resolver.mark_redis_down(err)
         return nil, err
     end
-    local ok_sel, sel_err = red:select(0)
-    if not ok_sel then
-        red:close()
-        return nil, sel_err or "select_0_failed"
+    -- Pools are per-DB, so only a fresh connection needs SELECT.
+    if (red:get_reused_times() or 0) == 0 then
+        local ok_sel, sel_err = red:select(0)
+        if not ok_sel then
+            red:close()
+            return nil, sel_err or "select_0_failed"
+        end
     end
     return red
 end

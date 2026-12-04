@@ -5,6 +5,7 @@ local temp_blacklist = require "resty.temp_blacklist"
 local redis = require "resty.redis"
 local cjson = require "cjson.safe"
 local upstream_redis = require "resty.upstream_redis"
+local upstream_balancer = require "resty.upstream_balancer"
 local site_resolver = require "resty.site_resolver"
 local acl_manager = require "resty.acl_manager"
 
@@ -66,8 +67,11 @@ local function matched_rule_id()
     return tostring(prio % SITE_PRIORITY_STRIDE)
 end
 
+-- Per-IP "seen" markers live in their own dict (as in request_stats) so the
+-- stats collector's get_keys walk over stats_cache stays small under attack.
 local function mark_once(stats_cache, key, interval)
-    return stats_cache:add(key, true, interval * 2)
+    local seen = ngx.shared.stats_seen or stats_cache
+    return seen:add(key, true, interval * 2)
 end
 
 local function mark_blocked_ip(stats_cache, interval, country, site_id, rule_type, rule_id)
@@ -335,6 +339,9 @@ function _M.run()
         return ngx.exit(502)
     end
     ngx.var.backend = backend
+    -- IP origins go through the keepalive upstream (resty.upstream_balancer);
+    -- hostname origins keep proxying straight to $backend.
+    ngx.var.origin_pass = upstream_balancer.pass_target(backend)
 end
 
 return _M

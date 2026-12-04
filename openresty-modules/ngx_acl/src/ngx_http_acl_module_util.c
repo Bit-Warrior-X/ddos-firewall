@@ -1215,6 +1215,135 @@ ngx_int_t compare_regex(ngx_http_request_t* r, char *regex_str, char *str) {
     return NGX_HTTP_ACL_FAIL;
 }
 
+#if (NGX_PCRE2)
+
+/* Compiled code (and JIT bookkeeping) is carved from the rule-copy pool; the
+ * pool's cleanup frees the JIT executable memory, the pool frees the rest. */
+static void *acl_regex_pool_malloc(size_t size, void *data)
+{
+    return ngx_palloc((ngx_pool_t *) data, size);
+}
+
+static void acl_regex_pool_free(void *p, void *data)
+{
+    (void) p;
+    (void) data;
+}
+
+static void acl_regex_cleanup(void *data)
+{
+    pcre2_code_free((pcre2_code *) data);
+}
+
+/* JIT has a small fixed stack; retry like the interpreter nginx used before. */
+static ngx_int_t acl_regex_exec_nojit(ngx_regex_t *re, ngx_str_t *s)
+{
+    pcre2_match_data *md = pcre2_match_data_create(1, NULL);
+    if (md == NULL)
+        return PCRE2_ERROR_NOMEMORY;
+    int n = pcre2_match(re, s->data, s->len, 0, PCRE2_NO_JIT, md, NULL);
+    pcre2_match_data_free(md);
+    return n;
+}
+
+#endif
+
+/*
+ * Compile an Operator_regex pattern once, into `pool` (the per-worker rule
+ * copy), with the same options compare_regex() uses (none: case-sensitive,
+ * unanchored). Under PCRE2 the code is also JIT-compiled when available.
+ * On failure *out stays NULL and the caller falls back to compare_regex().
+ */
+ngx_int_t ngx_http_acl_regex_precompile(ngx_pool_t *pool, const char *regex_str, void **out, ngx_log_t *log)
+{
+    *out = NULL;
+    if (pool == NULL || regex_str == NULL)
+        return NGX_ERROR;
+
+#if (NGX_PCRE2)
+    pcre2_general_context *gctx = pcre2_general_context_create(acl_regex_pool_malloc, acl_regex_pool_free, pool);
+    if (gctx == NULL)
+        return NGX_ERROR;
+    pcre2_compile_context *cctx = pcre2_compile_context_create(gctx);
+    if (cctx == NULL)
+        return NGX_ERROR;
+
+    int errcode;
+    PCRE2_SIZE erroff;
+    pcre2_code *re = pcre2_compile((PCRE2_SPTR) regex_str, ngx_strlen(regex_str), 0, &errcode, &erroff, cctx);
+    if (re == NULL) {
+        u_char errstr[128];
+        pcre2_get_error_message(errcode, errstr, sizeof(errstr));
+        ngx_log_error(NGX_LOG_WARN, log, 0,
+                      "ngx_http_acl: regex \"%s\" not precompiled: %s at offset %uz",
+                      regex_str, errstr, (size_t) erroff);
+        return NGX_ERROR;
+    }
+
+    ngx_pool_cleanup_t *cln = ngx_pool_cleanup_add(pool, 0);
+    if (cln == NULL) {
+        pcre2_code_free(re);
+        return NGX_ERROR;
+    }
+    cln->handler = acl_regex_cleanup;
+    cln->data = re;
+
+    /* Not fatal: pcre2_match() falls back to the interpreter. */
+    (void) pcre2_jit_compile(re, PCRE2_JIT_COMPLETE);
+
+    *out = re;
+    return NGX_OK;
+#else
+    ngx_regex_compile_t rc;
+    u_char              errstr[NGX_MAX_CONF_ERRSTR];
+    ngx_memzero(&rc, sizeof(ngx_regex_compile_t));
+    rc.pattern.data = (u_char *) regex_str;
+    rc.pattern.len  = ngx_strlen(regex_str);
+    rc.pool         = pool;
+    rc.err.len      = NGX_MAX_CONF_ERRSTR;
+    rc.err.data     = errstr;
+    if (ngx_regex_compile(&rc) != NGX_OK || rc.regex == NULL) {
+        ngx_log_error(NGX_LOG_WARN, log, 0, "ngx_http_acl: regex \"%s\" not precompiled: %V",
+                      regex_str, &rc.err);
+        return NGX_ERROR;
+    }
+    *out = rc.regex;
+    return NGX_OK;
+#endif
+}
+
+/* Operator_regex evaluation: exec the precompiled regex, or compile on demand. */
+ngx_int_t compare_regex_node(ngx_http_request_t* r, comparative_expression_t *exp_node, char *str) {
+    if (exp_node == NULL)
+        return NGX_HTTP_ACL_FAIL;
+    if (exp_node->regex == NULL)
+        return compare_regex(r, exp_node->exp_str, str);
+    if (str == NULL || r == NULL || r->connection == NULL) {
+        return NGX_HTTP_ACL_FAIL;
+    }
+
+    ngx_regex_t *re = exp_node->regex;
+    ngx_str_t subject;
+    subject.data = (u_char *) str;
+    subject.len  = ngx_strlen(str);
+
+    ngx_int_t n = ngx_regex_exec(re, &subject, NULL, 0);
+#if (NGX_PCRE2)
+    if (n == PCRE2_ERROR_JIT_STACKLIMIT)
+        n = acl_regex_exec_nojit(re, &subject);
+#endif
+    if (n >= 0) {
+        return NGX_HTTP_ACL_SUCCESS;
+    }
+
+    if (n != NGX_REGEX_NO_MATCHED) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ngx_http_acl: regex match error for \"%s\"", exp_node->exp_str);
+    }
+
+    return NGX_HTTP_ACL_FAIL;
+}
+
 char *ngx_http_acl_clone_c_str(ngx_http_request_t* r, char * src) {
     if (src == NULL)
         return NULL;

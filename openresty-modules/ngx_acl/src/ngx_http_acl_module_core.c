@@ -836,7 +836,7 @@ static ngx_int_t ngx_http_acl_handler_check_uri_path(ngx_http_request_t* r, comp
                 ret_value = NGX_HTTP_ACL_TRUE;
             break;
         case Operator_regex:
-            if (compare_regex(r, exp_node->exp_str, str_uri) == NGX_HTTP_ACL_SUCCESS)
+            if (compare_regex_node(r, exp_node, str_uri) == NGX_HTTP_ACL_SUCCESS)
                 ret_value = NGX_HTTP_ACL_TRUE;
             break;
         default:
@@ -950,7 +950,7 @@ static ngx_int_t ngx_http_acl_handler_check_user_agent(ngx_http_request_t* r, co
                 ret_value = NGX_HTTP_ACL_TRUE;
             break;
         case Operator_regex:
-            if (p_ua != NULL && p_ua->data != NULL && compare_regex(r, exp_node->exp_str, (char *)p_ua->data) == NGX_HTTP_ACL_SUCCESS)
+            if (p_ua != NULL && p_ua->data != NULL && compare_regex_node(r, exp_node, (char *)p_ua->data) == NGX_HTTP_ACL_SUCCESS)
                 ret_value = NGX_HTTP_ACL_TRUE;
             break;
         default:
@@ -1653,6 +1653,10 @@ static ngx_int_t ngx_http_acl_calc_comparative_expression(ngx_http_request_t* r,
  * lookups, frequency-table locks) used to run under the rule zone mutex, so
  * all workers serialized on it, up to 9 times per request. The copy is
  * refreshed under the mutex only when the zone's version changes.
+ * Regex rules are compiled into the copy's pool (exp_node->regex). The copy
+ * is swapped/destroyed only at the top of ngx_http_acl_process_acl_id(),
+ * before evaluation, and evaluation never yields, so no request can still be
+ * using a regex from a destroyed pool.
  */
 typedef struct {
     ngx_int_t           valid;
@@ -1720,8 +1724,14 @@ static acl_rule_list_t *acl_copy_rule_lists(ngx_pool_t *pool, acl_rule_list_t *s
                         break;
                     }
                     *dn->exp_node = *sn->exp_node;
+                    dn->exp_node->regex = NULL;
                     dn->exp_node->name_str = acl_copy_cstr(pool, sn->exp_node->name_str, ok);
                     dn->exp_node->exp_str = acl_copy_cstr(pool, sn->exp_node->exp_str, ok);
+                    /* Compile once per rule version; the regex lives and dies
+                     * with this pool. Failure leaves NULL (compile on demand). */
+                    if (*ok && dn->exp_node->op == Operator_regex && dn->exp_node->exp_str != NULL)
+                        (void) ngx_http_acl_regex_precompile(pool, dn->exp_node->exp_str,
+                                                             &dn->exp_node->regex, pool->log);
                 }
             }
         }

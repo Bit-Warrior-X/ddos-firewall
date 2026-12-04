@@ -16,6 +16,10 @@ ngx_int_t compare_ip_in_ip_list(ngx_http_request_t* r, char * ip_addr, char *ip_
 
 ngx_int_t compare_regex(ngx_http_request_t* r, char *regex_str, char *str);
 
+ngx_int_t ngx_http_acl_regex_precompile(ngx_pool_t *pool, const char *regex_str, void **out, ngx_log_t *log);
+
+ngx_int_t compare_regex_node(ngx_http_request_t* r, comparative_expression_t *exp_node, char *str);
+
 ngx_int_t compare_cookie_in_cookie_list(ngx_http_request_t* r, char * str_cookie, char *str_cookie_list);
 
 ngx_int_t compare_header_value_in_list(ngx_http_request_t* r, char * str_value, char *str_value_list);

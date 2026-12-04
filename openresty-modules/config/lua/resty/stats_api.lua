@@ -1,12 +1,12 @@
 local cjson = require "cjson.safe"
 local sparta_cli = require "resty.sparta_cli"
 local stats_worker = require "resty.stats_worker"
+local request_stats = require "resty.request_stats"
 
 local _M = { _VERSION = "1.3.0" }
 
 local function stats_interval()
-    local stats_cache = ngx.shared.stats_cache
-    return (stats_cache and stats_cache:get("STATS_INTERVAL")) or 60
+    return request_stats.STATS_INTERVAL
 end
 
 local function current_bucket(interval)

@@ -1,7 +1,25 @@
 local ngx = ngx
 local site_resolver = require "resty.site_resolver"
+local counter_buffer = require "resty.counter_buffer"
 
-local _M = { _VERSION = "1.3.0" }
+local _M = { _VERSION = "1.4.0" }
+
+-- Collector bucket length (seconds). stats_worker also publishes it in
+-- stats_cache "STATS_INTERVAL" for modules that still read it from shm.
+local STATS_INTERVAL = 60
+_M.STATS_INTERVAL = STATS_INTERVAL
+
+-- Additive counters are summed per worker and written to stats_cache by
+-- resty.counter_buffer once a second (stats_worker.start starts the timer).
+local counters = counter_buffer.new("stats_cache")
+
+-- Per-interval "seen" / cardinality markers (one per client IP under attack)
+-- live in their own dict so stats_cache stays small for the collector's and
+-- the live API's get_keys(0) walks. Falls back to stats_cache if the dict is
+-- not declared (old http_shared_dicts.conf).
+local function seen_dict()
+    return ngx.shared.stats_seen or ngx.shared.stats_cache
+end
 
 local UNKNOWN_SITE = "0"
 
@@ -171,22 +189,44 @@ end
 local MAX_DISTINCT_PER_INTERVAL = 2000
 local OTHER_VALUE = "(other)"
 
-local function stats_interval(stats_cache)
-    return (stats_cache and stats_cache:get("STATS_INTERVAL")) or 60
+-- Worker-local admission cache for bounded_incr, reset every bucket:
+-- admitted[key] = this worker already knows base..value exists in stats_cache;
+-- full[base]    = the bucket's distinct-value cap for base is reached.
+local admitted, full, admitted_bucket = {}, {}, nil
+
+local function current_bucket()
+    return math.floor(ngx.now() / STATS_INTERVAL) * STATS_INTERVAL
 end
 
 -- Returns the value the count was recorded under (value or the overflow value).
-local function bounded_incr(stats_cache, prefix, sid, value, n, interval, other)
+-- A value is admitted (and its key created) synchronously the first time any
+-- worker sees it in a bucket, so the "card:" count stays exact across workers;
+-- after that this worker only buffers the increment.
+local function bounded_incr(stats_cache, prefix, sid, value, n, bucket, other)
+    if bucket ~= admitted_bucket then
+        admitted, full, admitted_bucket = {}, {}, bucket
+    end
     local base = prefix .. sid .. ":"
-    if stats_cache:incr(base .. value, n) then
+    local key = base .. value
+    if admitted[key] then
+        counters:incr(key, n)
         return value
     end
-    local bucket = math.floor(ngx.now() / interval) * interval
-    local card = stats_cache:incr("card:" .. base .. bucket, 1, 0, interval * 2)
-    if card and card > MAX_DISTINCT_PER_INTERVAL then
-        value = other or OTHER_VALUE
+    if stats_cache:incr(key, n) then
+        admitted[key] = true
+        return value
     end
-    stats_cache:incr(base .. value, n, 0)
+    if not full[base] then
+        local card = seen_dict():incr("card:" .. base .. bucket, 1, 0, STATS_INTERVAL * 2)
+        if not (card and card > MAX_DISTINCT_PER_INTERVAL) then
+            stats_cache:incr(key, n, 0)
+            admitted[key] = true
+            return value
+        end
+        full[base] = true
+    end
+    value = other or OTHER_VALUE
+    counters:incr(base .. value, n)
     return value
 end
 
@@ -227,10 +267,10 @@ function _M.current_site_id()
     return sid
 end
 
-local function incr(stats_cache, sid, name, n)
+local function incr(_, sid, name, n)
     n = n or 1
-    stats_cache:incr(name, n, 0)
-    stats_cache:incr("s:" .. sid .. ":" .. name, n, 0)
+    counters:incr(name, n)
+    counters:incr("s:" .. sid .. ":" .. name, n)
 end
 
 local function log_origin(stats_cache, sid)
@@ -266,11 +306,11 @@ function _M.log_response()
     local sid = _M.current_site_id()
     local domain = request_domain()
 
-    local interval = stats_interval(stats_cache)
+    local bucket = current_bucket()
 
     local response_size = tonumber(ngx.var.bytes_sent) or 0
     incr(stats_cache, sid, "traffic_l7_tx", response_size)
-    bounded_incr(stats_cache, "domain_tx:", sid, domain, response_size, interval)
+    bounded_incr(stats_cache, "domain_tx:", sid, domain, response_size, bucket)
 
     local status = ngx.status
     if status >= 200 and status < 600 and not EXCLUDED_RESPONSE_STATUSES[status] then
@@ -322,11 +362,11 @@ function _M.log_response()
 
     local family = _M.content_type_family(ngx.var.sent_http_content_type)
     local ct_suffix = sid .. ":" .. family
-    stats_cache:incr("ct_req:" .. ct_suffix, 1, 0)
-    stats_cache:incr("ct_tx:" .. ct_suffix, response_size, 0)
+    counters:incr("ct_req:" .. ct_suffix, 1)
+    counters:incr("ct_tx:" .. ct_suffix, response_size)
     if cached then
-        stats_cache:incr("ct_creq:" .. ct_suffix, 1, 0)
-        stats_cache:incr("ct_ctx:" .. ct_suffix, response_size, 0)
+        counters:incr("ct_creq:" .. ct_suffix, 1)
+        counters:incr("ct_ctx:" .. ct_suffix, response_size)
     end
 
     local uri = ngx.var.uri or "/"
@@ -336,16 +376,16 @@ function _M.log_response()
     if #uri > 512 then
         uri = uri:sub(1, 512)
     end
-    local url_value = bounded_incr(stats_cache, "cmu_req:", sid, domain .. " " .. uri, 1, interval,
+    local url_value = bounded_incr(stats_cache, "cmu_req:", sid, domain .. " " .. uri, 1, bucket,
                                  OTHER_VALUE .. " " .. OTHER_VALUE)
     if CACHE_MISS_STATUS[cache_status] then
-        stats_cache:incr("cmu_miss:" .. sid .. ":" .. url_value, 1, 0)
+        counters:incr("cmu_miss:" .. sid .. ":" .. url_value, 1)
     end
 end
 
 function _M.track_request()
     local stats_cache = ngx.shared.stats_cache
-    local interval = stats_interval(stats_cache)
+    local bucket = current_bucket()
     local sid = _M.current_site_id()
     local domain = request_domain()
 
@@ -354,20 +394,20 @@ function _M.track_request()
     local request_size = tonumber(ngx.var.request_length) or 0
     incr(stats_cache, sid, "traffic_l7_rx", request_size)
 
-    domain = bounded_incr(stats_cache, "domain_req_count:", sid, domain, 1, interval)
-    stats_cache:incr("domain_rx:" .. sid .. ":" .. domain, request_size, 0)
+    domain = bounded_incr(stats_cache, "domain_req_count:", sid, domain, 1, bucket)
+    counters:incr("domain_rx:" .. sid .. ":" .. domain, request_size)
 
     -- Seen markers carry the bucket start so "unique in the interval" follows bucket edges.
     local ip = ngx.var.remote_addr
-    local bucket = math.floor(ngx.now() / interval) * interval
-    if stats_cache:add("seen_ip:" .. bucket .. ":" .. ip, true, interval * 2) then
-        stats_cache:incr("ip_count", 1, 0)
+    local seen = seen_dict()
+    if seen:add("seen_ip:" .. bucket .. ":" .. ip, true, STATS_INTERVAL * 2) then
+        counters:incr("ip_count", 1)
     end
-    if stats_cache:add("seen_site_ip:" .. bucket .. ":" .. sid .. ":" .. ip, true, interval * 2) then
-        stats_cache:incr("s:" .. sid .. ":ip_count", 1, 0)
+    if seen:add("seen_site_ip:" .. bucket .. ":" .. sid .. ":" .. ip, true, STATS_INTERVAL * 2) then
+        counters:incr("s:" .. sid .. ":ip_count", 1)
     end
 
-    bounded_incr(stats_cache, "ip_req_count:", sid, ip, 1, interval)
+    bounded_incr(stats_cache, "ip_req_count:", sid, ip, 1, bucket)
 
     local uri = ngx.var.uri or "/"
     if uri == "" then
@@ -376,13 +416,13 @@ function _M.track_request()
     if #uri > 512 then
         uri = uri:sub(1, 512)
     end
-    bounded_incr(stats_cache, "url_req_count:", sid, uri, 1, interval)
+    bounded_incr(stats_cache, "url_req_count:", sid, uri, 1, bucket)
 
     local ua = ngx.var.http_user_agent or "-"
     if #ua > 256 then
         ua = ua:sub(1, 256)
     end
-    bounded_incr(stats_cache, "ua_req_count:", sid, ua, 1, interval)
+    bounded_incr(stats_cache, "ua_req_count:", sid, ua, 1, bucket)
 
     local country, isp = "-", "-"
     local ok_geo, geo_lookup = pcall(require, "resty.geo_lookup")
@@ -391,19 +431,29 @@ function _M.track_request()
         country = c or "-"
         isp = i or "-"
     end
-    stats_cache:incr("country_req_count:" .. sid .. ":" .. country, 1, 0)
+    counters:incr("country_req_count:" .. sid .. ":" .. country, 1)
     ngx.var.stats_country = country ~= "-" and country or ""
 
     if #isp > 256 then
         isp = isp:sub(1, 256)
     end
-    stats_cache:incr("isp_req_count:" .. sid .. ":" .. isp, 1, 0)
+    counters:incr("isp_req_count:" .. sid .. ":" .. isp, 1)
 
     local referer = ngx.var.http_referer or "-"
     if #referer > 512 then
         referer = referer:sub(1, 512)
     end
-    bounded_incr(stats_cache, "referer_req_count:", sid, referer, 1, interval)
+    bounded_incr(stats_cache, "referer_req_count:", sid, referer, 1, bucket)
+end
+
+--- init_worker (every worker): start the per-worker counter flush timer.
+function _M.start()
+    counter_buffer.start()
+end
+
+--- Write this worker's buffered counters to stats_cache now.
+function _M.flush()
+    counter_buffer.flush_all()
 end
 
 return _M
