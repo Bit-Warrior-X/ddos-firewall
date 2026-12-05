@@ -308,13 +308,16 @@ local function subscriber(premature)
     if premature then
         return
     end
-    while true do
+    -- Graceful shutdown must be able to end this timer: never block forever and
+    -- stop looping once the worker is exiting (it used to spin on "closed").
+    local exiting = ngx.worker.exiting
+    while not exiting() do
         local red, err = get_redis(0)
         if not red then
             ngx.log(ngx.ERR, "shield_config: redis connect failed: ", tostring(err))
             ngx.sleep(2)
         else
-            red:set_timeout(0)
+            red:set_timeout(5000)
             local ok, serr = red:subscribe(CHANNEL)
             if not ok then
                 ngx.log(ngx.ERR, "shield_config: subscribe failed: ", tostring(serr))
@@ -322,11 +325,13 @@ local function subscriber(premature)
                 ngx.sleep(2)
             else
                 ngx.log(ngx.INFO, "shield_config: subscribed to ", CHANNEL)
-                while true do
+                while not exiting() do
                     local msg, rerr = red:read_reply()
                     if not msg then
                         if rerr and rerr ~= "timeout" then
-                            ngx.log(ngx.WARN, "shield_config: read_reply: ", tostring(rerr))
+                            if not exiting() then
+                                ngx.log(ngx.WARN, "shield_config: read_reply: ", tostring(rerr))
+                            end
                             break
                         end
                     elseif type(msg) == "table" and msg[1] == "message" then
@@ -344,6 +349,9 @@ local function subscriber(premature)
                     end
                 end
                 red:close()
+                if not exiting() then
+                    ngx.sleep(1)  -- no tight reconnect loop after an error
+                end
             end
         end
     end
