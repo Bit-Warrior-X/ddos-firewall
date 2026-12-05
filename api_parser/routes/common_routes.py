@@ -82,7 +82,7 @@ def health_check():
     else:
         try:
             proc = subprocess.run(
-                [systemctl_path, "status", config.L7_SERVICE, "--no-pager"],
+                [systemctl_path, "status", config.L7_SERVICE, "--no-pager", "--lines=0"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=5,

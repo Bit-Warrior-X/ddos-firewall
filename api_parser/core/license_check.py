@@ -138,8 +138,11 @@ def _snapshot_components(info: "LicenseInfo") -> Dict[str, Any]:
     if edge_file.get("present") and edge_file.get("state") == STATE_MANIPULATED:
         snap["edge_token_invalid"] = True
     try:
-        snap["site_projection"] = comp.project_site_entitlements_to_redis()
-        snap["sites_removed"] = comp.reconcile_expired_sites()
+        site_statuses: Dict[int, Any] = {}
+        snap["site_projection"] = comp.project_site_entitlements_to_redis(
+            _statuses_out=site_statuses
+        )
+        snap["sites_removed"] = comp.reconcile_expired_sites(statuses=site_statuses)
     except Exception as exc:
         snap["site_error"] = str(exc)
     return snap
@@ -178,13 +181,15 @@ def get_license_info(*, materialize: bool = True) -> LicenseInfo:
     )
     components: Dict[str, Any] = {}
     if materialize and status != STATUS_TRANSIENT:
-        components = _snapshot_components(info)
-        # Prefer edge.dlic timeline when present and valid.
+        # Prefer edge.dlic timeline when present and valid. Resolved before the
+        # (single) component snapshot so it is built once, from the final info.
+        # Hard-fail native statuses never take this branch, so the snapshot's
+        # clear_component_files() ordering relative to edge.dlic is unchanged.
         try:
             from core import component_licenses as comp
             from core.license_token import timeline_state
 
-            edge = comp.read_edge_token()
+            edge = comp.read_edge_token() if status in (STATUS_OK, STATUS_EXPIRED) else None
             if edge is not None:
                 st2, left2, overdue2 = timeline_state(edge.exp)
                 # Keep native status codes for hard fails; otherwise align days from v2.
@@ -204,9 +209,9 @@ def get_license_info(*, materialize: bool = True) -> LicenseInfo:
                         days_overdue=days_overdue,
                         state=state,
                     )
-                    components = _snapshot_components(info)
         except Exception:
             pass
+        components = _snapshot_components(info)
     return LicenseInfo(
         status=info.status,
         feature=info.feature,
@@ -273,9 +278,9 @@ def site_license_gate_response(site_id: int):
 
     if not comp.site_license_enforcement_active():
         return None
-    if comp.site_is_entitled(int(site_id)):
-        return None
     st = comp.evaluate_site_license(int(site_id))
+    if st.state in (comp.STATE_ACTIVE, comp.STATE_PAST_DUE):
+        return None
     code = 423 if st.state == STATE_EXPIRED else 402
     return jsonify({
         "status": "error",

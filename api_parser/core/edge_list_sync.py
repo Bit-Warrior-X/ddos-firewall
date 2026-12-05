@@ -8,6 +8,8 @@ Every EDGE_LIST_SYNC_INTERVAL seconds, snapshot:
         edge listeningports, temporaryblacklist, legacy ACL globals)
 and POST to the panel.
 """
+import hashlib
+import json
 import os
 import threading
 import time
@@ -33,6 +35,15 @@ def _license():
     return info
 
 SYNC_INTERVAL_SEC = getattr(config, "EDGE_LIST_SYNC_INTERVAL", 60)
+# Unchanged snapshots are not re-POSTed every tick; a full resend is still
+# forced at least this often (and after any failed send). <= 0 disables the
+# skip (send every tick, old behaviour).
+FORCE_RESEND_SEC = int(getattr(config, "EDGE_LIST_SYNC_FORCE_RESEND_SEC", 600))
+# Fields that change on every build without the configure state changing.
+_VOLATILE_KEYS = ("reported_at",)
+
+_last_sent_digest: Optional[str] = None
+_last_sent_at = 0.0
 INCLUDE_SSL_PEMS = bool(getattr(config, "EDGE_CONFIG_REPORT_INCLUDE_SSL_PEMS", False))
 
 
@@ -191,8 +202,20 @@ def build_edge_list_payload(token: str) -> Dict[str, Any]:
     return build_edge_configure_payload(token)
 
 
-def report_edge_lists_once() -> bool:
-    """Collect edge L4+L7 configure and POST to backend. Returns True on success."""
+def _payload_digest(payload: Dict[str, Any]) -> str:
+    stable = {k: v for k, v in payload.items() if k not in _VOLATILE_KEYS}
+    blob = json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def report_edge_lists_once(force: bool = False) -> bool:
+    """Collect edge L4+L7 configure and POST to backend. Returns True on success.
+
+    Skips the POST (returns True) when the snapshot is identical to the last
+    one the panel accepted and that was less than FORCE_RESEND_SEC ago.
+    """
+    global _last_sent_digest, _last_sent_at
+
     token = get_token()
     if not token:
         print("[EDGE_LIST_SYNC] No API token; skipping report", flush=True)
@@ -204,8 +227,20 @@ def report_edge_lists_once() -> bool:
         print(f"[EDGE_LIST_SYNC] Failed to build payload: {exc}", flush=True)
         return False
 
+    digest = _payload_digest(payload)
+    now = time.monotonic()
+    if (
+        not force
+        and FORCE_RESEND_SEC > 0
+        and digest == _last_sent_digest
+        and (now - _last_sent_at) < FORCE_RESEND_SEC
+    ):
+        return True
+
     ok = APIClient.report_edge_configure(payload)
     if ok:
+        _last_sent_digest = digest
+        _last_sent_at = now
         print(
             f"[EDGE_LIST_SYNC] Reported configure "
             f"whitelist={payload['whitelist_count']} "
@@ -215,6 +250,7 @@ def report_edge_lists_once() -> bool:
             flush=True,
         )
     else:
+        _last_sent_digest = None
         print("[EDGE_LIST_SYNC] Backend report failed", flush=True)
     return ok
 

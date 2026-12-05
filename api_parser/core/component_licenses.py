@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from core.license_token import (
     VerifiedToken,
     is_dorian_v2_token,
     parse_and_verify,
+    public_keys_signature,
     timeline_state,
 )
 
@@ -340,6 +342,57 @@ def site_license_enforcement_active() -> bool:
     return bool(list_site_license_ids())
 
 
+# Signature verification is the expensive part of each license tick; cache it
+# per file while the file (and the verify-key set) is unchanged. Only the
+# signature/structure result is cached -- expiry is always re-evaluated against
+# "now" by timeline_state() on every call.
+_VERIFY_CACHE_MAX_AGE_SEC = 600
+_VERIFY_CACHE_MAX_ENTRIES = 4096
+_verify_cache: Dict[Tuple[str, str, str], Any] = {}
+_verify_cache_lock = threading.Lock()
+
+
+def _file_stat_sig(path: Path) -> Tuple:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def verify_token_file_cached(path: Path, *, expect_typ: str, machine_id: str = "") -> VerifiedToken:
+    """parse_and_verify(read_token_file(path)) with a (path, stat, keys) cache.
+
+    Raises TokenError (cached as well) or OSError (never cached).
+    """
+    key = (str(path), expect_typ, machine_id or "")
+    stat_sig = _file_stat_sig(path)
+    keys_sig = public_keys_signature()
+    now = time.monotonic()
+    with _verify_cache_lock:
+        hit = _verify_cache.get(key)
+    if (
+        hit is not None
+        and hit[0] == stat_sig
+        and hit[1] == keys_sig
+        and (now - hit[2]) < _VERIFY_CACHE_MAX_AGE_SEC
+    ):
+        result = hit[3]
+        if isinstance(result, TokenError):
+            raise result
+        return result
+
+    raw = read_token_file(path)
+    try:
+        result = parse_and_verify(raw, expect_typ=expect_typ, machine_id=machine_id)
+    except TokenError as exc:
+        result = exc
+    with _verify_cache_lock:
+        if len(_verify_cache) >= _VERIFY_CACHE_MAX_ENTRIES:
+            _verify_cache.clear()
+        _verify_cache[key] = (stat_sig, keys_sig, now, result)
+    if isinstance(result, TokenError):
+        raise result
+    return result
+
+
 def _evaluate_token_file(
     name: str,
     path: Path,
@@ -350,8 +403,7 @@ def _evaluate_token_file(
     if not path.is_file():
         return ComponentFileStatus(name, STATE_MISSING, str(path), False, "file missing", typ=expect_typ)
     try:
-        raw = read_token_file(path)
-        tok = parse_and_verify(raw, expect_typ=expect_typ, machine_id=machine_id)
+        tok = verify_token_file_cached(path, expect_typ=expect_typ, machine_id=machine_id)
     except TokenError as exc:
         return ComponentFileStatus(
             name, STATE_MANIPULATED, str(path), True, str(exc), typ=expect_typ
@@ -406,11 +458,31 @@ def remove_site_license(site_id: int) -> bool:
     return ok
 
 
-def project_site_entitlements_to_redis(machine_id: str = "") -> Dict[str, Any]:
+# ent:* / license:site_entitlements projection: written only when the
+# entitlement content changes, when any projected key went missing (Redis
+# restart / flush / external delete), or at least every _PROJECTION_REFRESH_SEC.
+_PROJECTION_REFRESH_SEC = 300
+_projection_lock = threading.Lock()
+_last_projection: Dict[str, Any] = {"sig": None, "at": 0.0}
+
+
+def _projection_keys_present(rcli, entitled: List[int]) -> bool:
+    keys = ["license:site_entitlements"] + [f"ent:{sid}" for sid in entitled]
+    return int(rcli.exists(*keys) or 0) == len(keys)
+
+
+def project_site_entitlements_to_redis(
+    machine_id: str = "",
+    *,
+    _statuses_out: Optional[Dict[int, ComponentFileStatus]] = None,
+) -> Dict[str, Any]:
     entitled: List[int] = []
     statuses: List[Dict[str, Any]] = []
-    for site_id in list_site_license_ids():
+    site_ids = list_site_license_ids()
+    for site_id in site_ids:
         st = evaluate_site_license(site_id, machine_id=machine_id)
+        if _statuses_out is not None:
+            _statuses_out[site_id] = st
         statuses.append({
             "site_id": site_id,
             "state": st.state,
@@ -433,22 +505,63 @@ def project_site_entitlements_to_redis(machine_id: str = "") -> Dict[str, Any]:
         from core.redis_client import RedisClient
 
         rcli = RedisClient.get_client()
-        rcli.set("license:site_entitlements", json.dumps(meta))
-        for site_id in entitled:
-            rcli.set(f"ent:{site_id}", json.dumps({
-                "site_id": site_id,
-                "state": STATE_ACTIVE,
-                "updated_at": meta["updated_at"],
-            }))
-        for site_id in list_site_license_ids():
-            if site_id not in entitled:
-                rcli.delete(f"ent:{site_id}")
+        sig = json.dumps(
+            [meta["enforcement"], entitled, statuses, site_ids], sort_keys=True
+        )
+        with _projection_lock:
+            now = time.monotonic()
+            if (
+                _last_projection["sig"] == sig
+                and (now - _last_projection["at"]) < _PROJECTION_REFRESH_SEC
+                and _projection_keys_present(rcli, entitled)
+            ):
+                return meta
+            pipe = rcli.pipeline(transaction=False)
+            pipe.set("license:site_entitlements", json.dumps(meta))
+            for site_id in entitled:
+                pipe.set(f"ent:{site_id}", json.dumps({
+                    "site_id": site_id,
+                    "state": STATE_ACTIVE,
+                    "updated_at": meta["updated_at"],
+                }))
+            for site_id in site_ids:
+                if site_id not in entitled:
+                    pipe.delete(f"ent:{site_id}")
+            _last_projection["sig"] = None
+            pipe.execute()
+            _last_projection["sig"] = sig
+            _last_projection["at"] = now
     except Exception as exc:
         meta["redis_error"] = str(exc)
     return meta
 
 
-def reconcile_expired_sites(machine_id: str = "") -> List[int]:
+# Expired/manipulated sites whose L7 config was already deleted: site_id ->
+# monotonic time of the last full delete_site_config(). While none of the
+# site's fixed keys reappear, the full delete (SCAN domain:* + waf:* and
+# acl/ssl/shield PUBLISH fan-out) is not repeated every tick; it is still
+# re-run at least every _RECONCILE_REFRESH_SEC.
+_RECONCILE_REFRESH_SEC = 600
+_reconciled_sites: Dict[int, Any] = {}
+_reconcile_lock = threading.Lock()
+
+
+def _site_config_keys_present(rcli, site_id: int) -> bool:
+    from core.redis_client import RedisClient
+
+    keys = [f"site:{site_id}:domain"]
+    keys += [f"waf:{site_id}:{rt}" for rt in RedisClient.WAF_RULE_TYPES]
+    for prefix in ("cache", "listening", "upstreamservers",
+                   RedisClient.ORIGINROUTES_PREFIX, "compress", "ssl", "shield"):
+        keys.append(f"{prefix}:{site_id}")
+    return int(rcli.exists(*keys) or 0) > 0
+
+
+def reconcile_expired_sites(
+    machine_id: str = "",
+    *,
+    statuses: Optional[Dict[int, ComponentFileStatus]] = None,
+) -> List[int]:
     removed: List[int] = []
     if not site_license_enforcement_active():
         return removed
@@ -457,21 +570,40 @@ def reconcile_expired_sites(machine_id: str = "") -> List[int]:
     except Exception:
         return removed
 
-    for site_id in list_site_license_ids():
-        st = evaluate_site_license(site_id, machine_id=machine_id)
-        if st.state not in (STATE_EXPIRED, STATE_MANIPULATED):
-            continue
-        domain = ""
-        try:
-            rcli = RedisClient.get_client()
-            raw = rcli.get(f"site:{site_id}:domain")
-            if raw:
-                domain = raw.decode() if isinstance(raw, bytes) else str(raw)
-        except Exception:
+    with _reconcile_lock:
+        seen = set()
+        for site_id in list_site_license_ids():
+            st = (statuses or {}).get(site_id)
+            if st is None:
+                st = evaluate_site_license(site_id, machine_id=machine_id)
+            if st.state not in (STATE_EXPIRED, STATE_MANIPULATED):
+                continue
+            seen.add(site_id)
+            last = _reconciled_sites.get(site_id)
+            if last is not None and (time.monotonic() - last) < _RECONCILE_REFRESH_SEC:
+                try:
+                    if not _site_config_keys_present(RedisClient.get_client(), site_id):
+                        removed.append(site_id)
+                        continue
+                except Exception:
+                    pass
             domain = ""
-        ok, _ = RedisClient.delete_site_config(site_id, domain)
-        if ok:
-            removed.append(site_id)
+            try:
+                rcli = RedisClient.get_client()
+                raw = rcli.get(f"site:{site_id}:domain")
+                if raw:
+                    domain = raw.decode() if isinstance(raw, bytes) else str(raw)
+            except Exception:
+                domain = ""
+            ok, _ = RedisClient.delete_site_config(site_id, domain)
+            if ok:
+                removed.append(site_id)
+                _reconciled_sites[site_id] = time.monotonic()
+            else:
+                _reconciled_sites.pop(site_id, None)
+        for site_id in list(_reconciled_sites):
+            if site_id not in seen:
+                _reconciled_sites.pop(site_id, None)
     return removed
 
 
@@ -480,8 +612,8 @@ def read_edge_token(machine_id: str = "") -> Optional[VerifiedToken]:
     if not path.is_file():
         return None
     try:
-        return parse_and_verify(
-            read_token_file(path), expect_typ="edge", machine_id=machine_id or local_machine_id()
+        return verify_token_file_cached(
+            path, expect_typ="edge", machine_id=machine_id or local_machine_id()
         )
     except TokenError:
         return None

@@ -35,14 +35,12 @@ def _b64url_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode((text + pad).encode("ascii"))
 
 
-def _load_public_keys() -> List[Any]:
-    """Load verify keys (same family as classic LICENSE_PATH verify).
+def _public_key_paths() -> List[Path]:
+    """Candidate verify-key paths, in priority order.
 
     Order: PUBKEY_FILE (edge dual-run PEM), DORIAN_LICENSE_PUBKEYS,
     packaged platform_public_key.pem next to Angelos, license/ runtime dir.
     """
-    from cryptography.hazmat.primitives.serialization import load_pem_public_key
-
     paths: List[Path] = []
     primary = getattr(config, "PUBKEY_FILE", None)
     if primary:
@@ -61,6 +59,40 @@ def _load_public_keys() -> List[Any]:
     base = Path(getattr(config, "BASE_LICENSE_DIR", "/usr/local/share/dorian/license"))
     paths.append(base / "platform_public_key.pem")
     paths.append(base / "server_public_key.pem")
+    return paths
+
+
+def public_keys_signature() -> Tuple:
+    """Cheap stat-based fingerprint of the verify-key set (changes on rotate)."""
+    sig = []
+    for path in _public_key_paths():
+        try:
+            st = os.stat(path)
+        except OSError:
+            sig.append((str(path), None))
+            continue
+        sig.append((str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns))
+    return tuple(sig)
+
+
+_KEYS_CACHE: Optional[Tuple[Tuple, List[Any]]] = None
+
+
+def _load_public_keys() -> List[Any]:
+    """Load verify keys; parsed PEMs are reused while the key files are unchanged."""
+    global _KEYS_CACHE
+
+    sig = public_keys_signature()
+    cached = _KEYS_CACHE
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    keys = _load_public_keys_uncached(_public_key_paths())
+    _KEYS_CACHE = (sig, keys)
+    return keys
+
+
+def _load_public_keys_uncached(paths: List[Path]) -> List[Any]:
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
     keys = []
     seen = set()
