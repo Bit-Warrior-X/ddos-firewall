@@ -110,17 +110,13 @@ local function ipinfo(ip)
         return info
     end
     local mm_ready = maxminddb and maxminddb.initted and maxminddb.initted()
+    -- traits.autonomous_system_number via geo_lookup's narrow mmdb read (shared
+    -- per-IP LRU, no full-record decode). The dbip mmdb has no top-level or
+    -- camelCase ASN field, so this is what the old full lookup() returned.
     local asn
     if mm_ready then
-        local rec = maxminddb.lookup and maxminddb.lookup(ip)
-        if type(rec) == "table" then
-            local traits = rec.traits or rec
-            asn = traits.autonomous_system_number
-                or traits.autonomousSystemNumber
-                or rec.autonomous_system_number
-        end
+        asn = normalize_asn(geo_lookup.asn(ip))
     end
-    asn = normalize_asn(asn)
     local isp = select(3, geo_lookup.get(ip)) or ""
     local is_tor, cls = isp_class(isp)
     info = {

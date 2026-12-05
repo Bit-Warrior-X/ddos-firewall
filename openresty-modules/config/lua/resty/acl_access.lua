@@ -54,6 +54,12 @@ local WAF_RULE_TYPE_OTHER = "other"
 -- acl_manager offsets each site's priorities by this; the remainder is the Angelos rule id.
 local SITE_PRIORITY_STRIDE = 100000
 
+local process_acl_id = handle_acl.process_acl_id
+
+-- shield.run only reads opts.whitelisted.
+local SHIELD_OPTS = { whitelisted = false }
+local SHIELD_OPTS_WL = { whitelisted = true }
+
 local function stats_interval()
     local stats_cache = ngx.shared.stats_cache
     return (stats_cache and stats_cache:get("STATS_INTERVAL")) or 60
@@ -220,6 +226,74 @@ local function literal_path_pattern(request_uri)
     return "^" .. path:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?%{%}|\\]", "\\%0") .. "(\\?|$)"
 end
 
+local function mark_block(stats_cache, interval, site_id, rule_id, action)
+    local country = geo_lookup.country()
+    ngx.var.acl_blocked = 1
+    ngx.var.acl_rule_id = RULE_NAMES[rule_id] or tostring(rule_id)
+    ngx.var.acl_ret = action
+
+    local rule_type = WAF_RULE_TYPE_OTHER
+    local waf_rule_id
+    if action ~= "internal_error" and action ~= "no_license" and action ~= "unknown" then
+        rule_type = WAF_RULE_TYPES[rule_id] or WAF_RULE_TYPE_OTHER
+        waf_rule_id = matched_rule_id()
+    end
+    mark_blocked_ip(stats_cache, interval, country, site_id, rule_type, waf_rule_id)
+
+    if action == "drop_block" then
+        add_temporaryblacklist(
+            rule_id,
+            ngx.var.remote_addr or "",
+            literal_path_pattern(ngx.var.request_uri or ngx.var.uri or "/"),
+            RULE_NAMES[rule_id]
+        )
+    end
+end
+
+-- Module-level (no per-request closures): ALLOW_RULE / ALLOW_NO_RULE return
+-- "allow" / "no_rule"; every other result is marked and ends the request.
+local function handle_result(stats_cache, interval, site_id, rule_id, ret)
+    if ret == ACL_RETURN_ALLOW_RULE then
+        return "allow"
+    elseif ret == ACL_RETURN_ALLOW_NO_RULE then
+        return "no_rule"
+    elseif ret == ACL_RETURN_INTERNAL_ERROR then
+        mark_block(stats_cache, interval, site_id, rule_id, "internal_error")
+        return ngx.exit(501)
+    elseif ret == ACL_RETURN_NO_LICENSE then
+        mark_block(stats_cache, interval, site_id, rule_id, "no_license")
+        return ngx.exit(444)
+    elseif ret == ACL_RETURN_DROP then
+        mark_block(stats_cache, interval, site_id, rule_id, "drop")
+        return ngx.exit(444)
+    elseif ret == ACL_RETURN_DROP_BLOCK then
+        mark_block(stats_cache, interval, site_id, rule_id, "drop_block")
+        return ngx.exit(444)
+    elseif ret == ACL_RETURN_DENY then
+        mark_block(stats_cache, interval, site_id, rule_id, "deny")
+        return ngx.exit(403)
+    elseif ret == ACL_RETURN_CAPTCHA_START then
+        mark_block(stats_cache, interval, site_id, rule_id, "captcha_start")
+        return ngx.exit(403)
+    else
+        mark_block(stats_cache, interval, site_id, rule_id, "unknown")
+        return ngx.exit(501)
+    end
+end
+
+-- resty.shield is optional; cached once loaded instead of pcall(require) per
+-- request (a failed load is still retried on the next request, as before).
+local shield_run
+local function get_shield_run()
+    if not shield_run then
+        local ok_sh, shield = pcall(require, "resty.shield")
+        if ok_sh and type(shield) == "table" and shield.run then
+            shield_run = shield.run
+        end
+    end
+    return shield_run
+end
+
 function _M.run()
     local stats_cache = ngx.shared.stats_cache
     local interval = stats_interval()
@@ -241,64 +315,11 @@ function _M.run()
     -- Merge Host-scoped site WAF rules into ngx_acl when Redis config changes.
     pcall(acl_manager.ensure_applied)
 
-    local function mark_block(rule_id, ret, action)
-        local country = geo_lookup.country()
-        ngx.var.acl_blocked = 1
-        ngx.var.acl_rule_id = RULE_NAMES[rule_id] or tostring(rule_id)
-        ngx.var.acl_ret = action
-
-        local rule_type = WAF_RULE_TYPE_OTHER
-        local waf_rule_id
-        if action ~= "internal_error" and action ~= "no_license" and action ~= "unknown" then
-            rule_type = WAF_RULE_TYPES[rule_id] or WAF_RULE_TYPE_OTHER
-            waf_rule_id = matched_rule_id()
-        end
-        mark_blocked_ip(stats_cache, interval, country, site_id, rule_type, waf_rule_id)
-
-        if action == "drop_block" then
-            add_temporaryblacklist(
-                rule_id,
-                ngx.var.remote_addr or "",
-                literal_path_pattern(ngx.var.request_uri or ngx.var.uri or "/"),
-                RULE_NAMES[rule_id]
-            )
-        end
-    end
-
-    local function handle_result(rule_id, ret)
-        if ret == ACL_RETURN_ALLOW_RULE then
-            return "allow"
-        elseif ret == ACL_RETURN_INTERNAL_ERROR then
-            mark_block(rule_id, ret, "internal_error")
-            return ngx.exit(501)
-        elseif ret == ACL_RETURN_NO_LICENSE then
-            mark_block(rule_id, ret, "no_license")
-            return ngx.exit(444)
-        elseif ret == ACL_RETURN_DROP then
-            mark_block(rule_id, ret, "drop")
-            return ngx.exit(444)
-        elseif ret == ACL_RETURN_DROP_BLOCK then
-            mark_block(rule_id, ret, "drop_block")
-            return ngx.exit(444)
-        elseif ret == ACL_RETURN_DENY then
-            mark_block(rule_id, ret, "deny")
-            return ngx.exit(403)
-        elseif ret == ACL_RETURN_CAPTCHA_START then
-            mark_block(rule_id, ret, "captcha_start")
-            return ngx.exit(403)
-        elseif ret == ACL_RETURN_ALLOW_NO_RULE then
-            return "no_rule"
-        else
-            mark_block(rule_id, ret, "unknown")
-            return ngx.exit(501)
-        end
-    end
-
     -- Whitelist (ACL id 1) first so Shield can skip most denies for trusted IPs.
     local whitelisted = false
     do
-        local ret = handle_acl.process_acl_id(1)
-        local res = handle_result(1, ret)
+        local ret = process_acl_id(1)
+        local res = handle_result(stats_cache, interval, site_id, 1, ret)
         if res == "allow" then
             whitelisted = true
         elseif res ~= "no_rule" then
@@ -307,9 +328,9 @@ function _M.run()
     end
 
     -- Proxy Shield pipeline (feeds, access mode, traps, filters, sharing, …).
-    local ok_sh, shield = pcall(require, "resty.shield")
-    if ok_sh and shield and shield.run then
-        local refused = shield.run(site_id, { whitelisted = whitelisted })
+    local run_shield = get_shield_run()
+    if run_shield then
+        local refused = run_shield(site_id, whitelisted and SHIELD_OPTS_WL or SHIELD_OPTS)
         if refused then
             return
         end
@@ -317,8 +338,8 @@ function _M.run()
 
     if not whitelisted then
         for rule_id = 2, 9 do
-            local ret = handle_acl.process_acl_id(rule_id)
-            local res = handle_result(rule_id, ret)
+            local ret = process_acl_id(rule_id)
+            local res = handle_result(stats_cache, interval, site_id, rule_id, ret)
             if res == "allow" then
                 break
             end

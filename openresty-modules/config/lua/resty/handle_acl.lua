@@ -60,16 +60,21 @@ function _M.process_acl_id(id)
     return rc
 end
 
+-- Resolved once: on an ngx_acl build without the symbol the lookup throws
+-- (the C call itself cannot), which used to cost a pcall(closure) per call.
+local ok_mp, acl_matched_priority = pcall(function()
+    return C.ngx_http_acl_matched_priority
+end)
+if not ok_mp then
+    acl_matched_priority = nil
+end
+
 --- Priority of the rule matched by the last process_acl_id call, or nil.
 function _M.matched_priority()
-    local r = get_request()
-    local ok, prio = pcall(function()
-        return C.ngx_http_acl_matched_priority(r)
-    end)
-    if not ok then
+    if not acl_matched_priority then
         return nil
     end
-    prio = tonumber(prio)
+    local prio = tonumber(acl_matched_priority(get_request()))
     if not prio or prio < 0 then
         return nil
     end

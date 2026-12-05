@@ -39,6 +39,14 @@ local STALE_PREFIX = "stale:"
 local STALE_ID_TTL = 3600
 local NEG_TTL = 5
 local neg_cache = lrucache.new(4096)
+-- Bumped by invalidate_domain_cache(); a per-worker miss only counts while the
+-- epoch it was cached under is current, so one worker's invalidation (the ACL
+-- subscriber runs in a single worker) clears every worker's misses.
+local NEG_EPOCH_KEY = "neg_epoch"
+
+local function neg_epoch(dict)
+    return dict and dict:get(NEG_EPOCH_KEY) or 0
+end
 
 -- Shared Redis circuit breaker: while open, hot paths skip Redis entirely.
 local BREAKER_KEY = "redis_down"
@@ -337,7 +345,7 @@ local function cache_set(cache_key, site_id)
         -- Misses live in the per-worker LRU: a random-Host flood must not
         -- evict real hosts from the shared dict.
         if neg_cache then
-            neg_cache:set(cache_key, true, NEG_TTL)
+            neg_cache:set(cache_key, neg_epoch(ngx.shared[SHM_NAME]), NEG_TTL)
         end
         return
     end
@@ -425,8 +433,11 @@ function _M.lookup_site_id(host)
     if hit then
         return remember(cached_id)
     end
-    if neg_cache and neg_cache:get(cache_key) then
-        return remember(nil)
+    if neg_cache then
+        local epoch = neg_cache:get(cache_key)
+        if epoch ~= nil and epoch == neg_epoch(dict) then
+            return remember(nil)
+        end
     end
 
     -- Do not negative-cache Redis failures; serve last-known-good instead.
@@ -506,6 +517,9 @@ function _M.invalidate_domain_cache()
     local dict = ngx.shared[SHM_NAME]
     if neg_cache then
         neg_cache:flush_all()
+    end
+    if dict then
+        dict:incr(NEG_EPOCH_KEY, 1, 0)
     end
     if not dict or not YIELDABLE_PHASES[ngx.get_phase()] then
         return

@@ -273,7 +273,7 @@ function _M.dispatch_timestamps()
 end
 
 local function l4_timestamps()
-    local output = sparta_cli.run("sparta_cli TRAFFIC_TIMESTAMPS")
+    local output = sparta_cli.run_command("TRAFFIC_TIMESTAMPS")
     if not output then
         return nil
     end
@@ -315,7 +315,7 @@ function _M.l4_attack_stats()
         timestamp = tostring(timestamps[#timestamps])
     end
 
-    local output, err = sparta_cli.capture("sparta_cli TRAFFIC_STATS " .. timestamp)
+    local output, err = sparta_cli.command("TRAFFIC_STATS", timestamp)
     if err then
         if output and output:find("No data found") then
             respond_error(ngx.HTTP_NOT_FOUND, "No data found for timestamp " .. timestamp)

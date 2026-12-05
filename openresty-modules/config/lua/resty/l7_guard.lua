@@ -121,8 +121,9 @@ local function count(dict, kind, ip, bucket, ttl)
     return v or 0
 end
 
-local function is_reset()
-    if ngx.var.status ~= "499" then
+-- status: ngx.var.status, read once per request by _M.log().
+local function is_reset(status)
+    if status ~= "499" then
         return false
     end
     local addr = ngx.var.upstream_addr
@@ -132,8 +133,8 @@ local function is_reset()
     return (tonumber(ngx.var.request_time) or 1) < 0.005
 end
 
-local function is_rejected()
-    if ngx.var.status ~= "444" then
+local function is_rejected(status)
+    if status ~= "444" then
         return false
     end
     return ngx.var.limit_req_status == "REJECTED"
@@ -141,8 +142,7 @@ local function is_rejected()
         or ngx.var.waf_rule_type == "temporary-block"
 end
 
-local function is_bad_request()
-    local status = ngx.var.status
+local function is_bad_request(status)
     if status ~= "400" and status ~= "408" then
         return false
     end
@@ -230,13 +230,14 @@ function _M.log()
     local req = count(dict, "req", ip, bucket, ttl)
     local c = { req = req }
     local hit = false
-    if is_bad_request() then
+    local status = ngx.var.status
+    if is_bad_request(status) then
         c.bad = count(dict, "bad", ip, bucket, ttl)
         hit = c.bad >= cfg.bad_threshold
-    elseif is_reset() then
+    elseif is_reset(status) then
         c.rst = count(dict, "rst", ip, bucket, ttl)
         hit = c.rst >= cfg.rst_threshold
-    elseif is_rejected() then
+    elseif is_rejected(status) then
         c.rej = count(dict, "rej", ip, bucket, ttl)
         hit = c.rej >= cfg.rej_threshold
     end

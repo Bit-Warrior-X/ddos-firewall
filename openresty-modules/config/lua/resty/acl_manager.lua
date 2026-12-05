@@ -15,10 +15,32 @@ local worker    = ngx.worker
 local shared    = ngx.shared
 local sleep     = ngx.sleep
 local null      = ngx.null
+local unpack    = unpack or table.unpack
 
 local _M = { _VERSION = "2.0.0" }
 
 local REDIS_SOCK = "unix:/tmp/redis.sock"
+
+-- One subscriber per nginx instance (resty.leader), not one per worker: every
+-- handler below only touches shared state (Redis, the acl_cache shm, the
+-- acl_init_state version and the site_resolver map/neg-cache epoch), and
+-- apply_to_engine reads rules from shm, so the other workers need no copy.
+local SUB_LEADER = "acl_subscriber"
+local SUB_TTL = 15   -- > read timeout (5s): renewed after every read
+local SUB_TICK = 5   -- how often a non-leader checks for a vacant leadership
+-- Exact keyevent channels instead of PSUBSCRIBE __keyevent@0__:*: Redis then
+-- only delivers the four events the handler used (no glob match per event,
+-- no expire/incr/lpush/... traffic to filter in Lua).
+local KEYEVENT_CHANNELS = {
+    "__keyevent@0__:set",
+    "__keyevent@0__:hset",
+    "__keyevent@0__:del",
+    "__keyevent@0__:expired",
+}
+local KEYEVENT_SET = {}
+for _, ch in ipairs(KEYEVENT_CHANNELS) do
+    KEYEVENT_SET[ch] = true
+end
 local VERSION_KEY = "acl_config_version"
 local APPLIED_KEY = "acl_applied_version"
 local APPLYING_PREFIX = "acl_applying:"
@@ -188,6 +210,10 @@ local function build_merged_cfg(rule_meta)
             local cfg
             if cache then
                 local err
+                -- Read through to the shm: the subscriber that invalidated
+                -- this key may run in another worker (its delete is not
+                -- polled into this worker's L1).
+                cache.lru:delete(key)
                 cfg, err = cache:get(key, nil, loader_rule, key)
                 if not cfg and err and err ~= "not_found" then
                     log(WARN, "failed loading ", key, ": ", tostring(err))
@@ -407,106 +433,146 @@ function _M.delete_rule(rule_id, site_id)
     bump_version()
 end
 
-function _M.start_redis_subscriber(premature)
-    if premature then
+local function handle_payload(payload)
+    log(DEBUG, "acl update payload=", payload)
+    local action, site_id, rule_type = parse_waf_payload(payload)
+    if action and rule_type then
+        local rule = acl_rules_by_name[rule_type]
+        if rule then
+            if action == "delete" then
+                _M.delete_rule(rule.id, site_id)
+            else
+                _M.update_rule(rule.id, site_id)
+            end
+        end
+    elseif payload:match("^domain:") then
+        bump_version()
+    end
+end
+
+local leader = require "resty.leader"
+local subscribing = false
+
+--- Leader-only: SUBSCRIBE and handle updates until an error, worker exit or
+--- loss of leadership. Returns true if it got as far as subscribing.
+local function subscribe_once()
+    local red, err = get_redis_connection(2000)
+    if not red then
+        log(ERR, "start_redis_subscriber: redis conn failed: ", tostring(err))
+        return false
+    end
+
+    pcall(function() red:set_timeout(5000) end)
+
+    local ok_sub, perr1 = red:subscribe("acl:updates")
+    if not ok_sub then
+        log(ERR, "start_redis_subscriber: subscribe acl:updates failed: ", tostring(perr1))
+        pcall(red.close, red)
+        return false
+    end
+
+    local ok_ke, perr2 = red:subscribe(unpack(KEYEVENT_CHANNELS))
+    if not ok_ke then
+        log(WARN, "start_redis_subscriber: subscribe __keyevent@0__ channels failed: ", tostring(perr2))
+    end
+
+    log(INFO, "start_redis_subscriber: subscribed to acl:updates")
+
+    -- Changes published while no worker was subscribed (leader hand-over,
+    -- reconnect) were missed: reload every site's rules once.
+    local ok_load, lerr = pcall(_M.load_all_rules)
+    if not ok_load then
+        log(ERR, "start_redis_subscriber: resync failed: ", tostring(lerr))
+    end
+
+    while not worker.exiting() do
+        local msg, read_err = red:read_reply()
+        if not msg then
+            if read_err ~= "timeout" then
+                log(ERR, "start_redis_subscriber: pubsub read_reply failed: ", tostring(read_err))
+                break
+            end
+        elseif type(msg) == "table" and msg[1] == "message" then
+            local channel, payload = msg[2], msg[3]
+            if (channel == "acl:updates" or KEYEVENT_SET[channel])
+                    and type(payload) == "string" then
+                handle_payload(payload)
+            end
+        end
+        if not leader.hold(SUB_LEADER, SUB_TTL) then
+            break
+        end
+    end
+
+    pcall(red.close, red)
+    return true
+end
+
+local function subscriber_loop(premature)
+    if premature or worker.exiting() then
+        subscribing = false
+        leader.release(SUB_LEADER)
         return
     end
 
     log(INFO, "Starting Redis subscriber for site-scoped ACL updates...")
 
     local backoff = 1
+    while not worker.exiting() and leader.hold(SUB_LEADER, SUB_TTL) do
+        local ok, subscribed = pcall(subscribe_once)
+        if not ok then
+            log(ERR, "start_redis_subscriber: ", tostring(subscribed))
+        elseif subscribed then
+            backoff = 1
+        end
+        if worker.exiting() then
+            break
+        end
+        sleep(backoff)
+        backoff = math.min(backoff * 2, 30)
+    end
+
+    subscribing = false
+    leader.release(SUB_LEADER)
+    log(INFO, "start_redis_subscriber: exiting")
+end
+
+--- Every worker ticks; only the leader runs the subscriber. A dead or retired
+--- leader is replaced within SUB_TTL + SUB_TICK.
+local function subscriber_tick(premature)
+    if premature or worker.exiting() then
+        if not subscribing then
+            leader.release(SUB_LEADER)
+        end
+        return
+    end
+    if not subscribing and leader.hold(SUB_LEADER, SUB_TTL) then
+        subscribing = true
+        local ok, err = timer_at(0, subscriber_loop)
+        if not ok then
+            subscribing = false
+            leader.release(SUB_LEADER)
+            log(ERR, "start_redis_subscriber: failed to start subscriber: ", tostring(err))
+        end
+    end
+    local ok, err = timer_at(SUB_TICK, subscriber_tick)
+    if not ok then
+        log(ERR, "start_redis_subscriber: failed to reschedule tick: ", tostring(err))
+    end
+end
+
+--- Called once per worker from init_worker (via a timer).
+function _M.start_redis_subscriber(premature)
+    if premature then
+        return
+    end
 
     local ok_k, err_k = timer_at(0, pubsub_keepalive_ping)
     if not ok_k then
         log(ERR, "start_redis_subscriber: failed to start keepalive timer: ", tostring(err_k))
     end
 
-    while not worker.exiting() do
-        local red, err = get_redis_connection(2000)
-        if not red then
-            log(ERR, "start_redis_subscriber: redis conn failed: ", tostring(err))
-            sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
-            goto continue
-        end
-
-        pcall(function() red:set_timeout(5000) end)
-
-        local ok_sub, perr1 = red:subscribe("acl:updates")
-        if not ok_sub then
-            log(ERR, "start_redis_subscriber: subscribe acl:updates failed: ", tostring(perr1))
-            pcall(red.close, red)
-            sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
-            goto continue
-        end
-
-        local ok_psub, perr2 = red:psubscribe("__keyevent@0__:*")
-        if not ok_psub then
-            log(WARN, "start_redis_subscriber: psubscribe __keyevent@0__:* failed: ", tostring(perr2))
-        end
-
-        log(INFO, "start_redis_subscriber: subscribed to acl:updates")
-        backoff = 1
-
-        while not worker.exiting() do
-            local msg, read_err = red:read_reply()
-            if not msg then
-                if read_err ~= "timeout" then
-                    log(ERR, "start_redis_subscriber: pubsub read_reply failed: ", tostring(read_err))
-                    break
-                end
-            elseif type(msg) == "table" then
-                local payload
-                if msg[1] == "message" and msg[2] == "acl:updates" then
-                    payload = msg[3]
-                elseif msg[1] == "pmessage" then
-                    local channel = msg[3]
-                    payload = msg[4]
-                    if channel ~= "__keyevent@0__:set"
-                        and channel ~= "__keyevent@0__:hset"
-                        and channel ~= "__keyevent@0__:del"
-                        and channel ~= "__keyevent@0__:expired" then
-                        payload = nil
-                    end
-                end
-
-                if type(payload) == "string" then
-                    log(DEBUG, "acl update payload=", payload)
-                    local action, site_id, rule_type = parse_waf_payload(payload)
-                    if action and rule_type then
-                        local rule = acl_rules_by_name[rule_type]
-                        if rule then
-                            if action == "delete" then
-                                _M.delete_rule(rule.id, site_id)
-                            else
-                                _M.update_rule(rule.id, site_id)
-                            end
-                        end
-                    elseif payload:match("^domain:") then
-                        bump_version()
-                    end
-                end
-            end
-        end
-
-        pcall(function()
-            pcall(red.unsubscribe, red, "acl:updates")
-            pcall(red.punsubscribe, red, "__keyevent@0__:*")
-            pcall(red.quit, red)
-            pcall(red.close, red)
-        end)
-
-        if worker.exiting() then
-            break
-        end
-
-        sleep(backoff)
-        backoff = math.min(backoff * 2, 30)
-        ::continue::
-    end
-
-    log(INFO, "start_redis_subscriber: exiting")
+    subscriber_tick(false)
 end
 
 _M.acl_rules = acl_rules

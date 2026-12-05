@@ -230,6 +230,9 @@ end
 local EMPTY_RANGES = { los = {}, his = {}, n = 0 }
 local feed_ranges = EMPTY_RANGES
 local feed_count = 0
+-- Last applied payload: an unchanged feed (the common case on every 30s poll)
+-- skips the JSON decode + CIDR parse + sort (~25ms for the ~85KB live feed).
+local feed_raw, feed_list
 
 --- Refresh at most once per FEED_TTL per worker: feed_at moves forward before
 --- the Redis call (no stampede from concurrent requests), the shared circuit
@@ -258,8 +261,15 @@ local function refresh_feeds()
         return
     end
     red:set_keepalive(10000, 100)
+    if raw == ngx.null then
+        raw = nil
+    end
+    if feed_list and raw == feed_raw then
+        feed_cidrs = feed_list
+        return
+    end
     local list = {}
-    if raw and raw ~= ngx.null and raw ~= "" then
+    if raw and raw ~= "" then
         local obj = cjson.decode(raw)
         if type(obj) == "table" and type(obj.cidrs) == "table" then
             list = obj.cidrs
@@ -271,6 +281,7 @@ local function refresh_feeds()
     feed_cidrs = list
     feed_count = #list
     feed_ranges = feed_count > 0 and build_ranges(list) or EMPTY_RANGES
+    feed_raw, feed_list = raw, list
 end
 
 function _M.feed_cidrs()
