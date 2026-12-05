@@ -53,8 +53,6 @@
  static ngx_int_t ngx_http_req_status_write_filter(ngx_http_request_t *r,
          off_t bsent);
  
- static ngx_int_t get_pid_shared_memory();
- static ngx_int_t save_pid_shared_memory();
  
  static ngx_int_t ngx_http_req_status_init_worker(ngx_cycle_t *cycle);
  
@@ -1200,73 +1198,6 @@
      return NGX_OK;
  }
  
- static ngx_int_t save_pid_shared_memory()
- {
-     int shmid;
-     key_t key;
-     char *shm;
- 
-     // Generate a unique key
-     key = ftok(".", 'a');
- 
-     // Get the shared memory segment ID
-     shmid = shmget(key, SHM_SIZE, 0666 | IPC_CREAT);
-     if (shmid == -1) {
-         perror("shmget");
-         return -1;
-     }
- 
-     // Attach the shared memory segment
-     shm = (char *)shmat(shmid, NULL, 0);
-     if (shm == (char *) -1) {
-         perror("shmat");
-         return -1;
-     }
-     
-     pid_t pid = getpid();
-     
-     sprintf(shm, "%d", pid);
- 
-     //syslog(LOG_INFO, "Data written to shared memory: %d\n", pid);
- 
-     return 0;
- 
- }
- 
- static ngx_int_t get_pid_shared_memory()
- {
-     int shmid;
-     key_t key;
-     char *shm;
- 
-     // Generate a unique key
-     key = ftok(".", 'a');
- 
-     // Get the shared memory segment ID
-     shmid = shmget(key, SHM_SIZE, 0666 | IPC_CREAT);
-     if (shmid == -1) {
-         syslog(LOG_INFO, "shmget error\n");
-         return -1;
-     }
- 
-     // Attach the shared memory segment
-     shm = (char *)shmat(shmid, NULL, 0);
-     if (shm == (char *) -1) {
-         syslog(LOG_INFO, "shmat error\n");
-         return -1;
-     }
-     
-     int shared_pid = atoi(shm);
-     
-     // Detach the shared memory segment
-     if (shmdt(shm) == -1) {
-         syslog(LOG_INFO, "shmdt error\n");
-         return -1;
-     }
- 
-     return shared_pid;
- }
- 
  // Timer callback function
  static void
  ngx_http_req_status_timer_callback(ngx_event_t *ev) {
@@ -1282,8 +1213,10 @@
  
      ngx_log_debug(NGX_LOG_DEBUG_CORE, cycle->log, 0, "Timer callback is started");
  
-     pid_t pid = getpid();
-     if (get_pid_shared_memory() != pid) {
+     /* Never re-arm while the worker is exiting: a pending timer keeps a
+      * gracefully stopping worker alive ("worker process is shutting down"
+      * forever after QUIT/HUP). */
+     if (ngx_exiting || ngx_quit || ngx_terminate) {
          return;
      }
  
@@ -1335,7 +1268,15 @@
          return NGX_ERROR;
      }
  
-     if (rmcf->req_status_enable == 1) {
+     /* One worker resets the shared bandwidth counters. Worker slot 0 instead
+      * of the old SysV shm pid election, whose ftok(".") key was shared by
+      * every nginx started from the same cwd (and cost shmget/shmat/shmdt
+      * per tick). Cache manager/loader also run init_process with
+      * ngx_worker == 0, hence the ngx_process check: a second process
+      * resetting last_traffic right after the first zeroes the bandwidth. */
+     if (rmcf->req_status_enable == 1
+         && ngx_process == NGX_PROCESS_WORKER && ngx_worker == 0)
+     {
  
          ngx_event_t *ev;
  
@@ -1347,8 +1288,9 @@
          ev->data = cycle;
          ev->handler = ngx_http_req_status_timer_callback;
          ev->log = cycle->log;
+         /* Lets a gracefully exiting worker leave without waiting on it. */
+         ev->cancelable = 1;
  
-         save_pid_shared_memory();
          ngx_add_timer(ev, 2000); // Set for 2 seconds
          
      }

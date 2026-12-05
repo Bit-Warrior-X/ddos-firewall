@@ -1926,6 +1926,9 @@ static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * a
     }
 }
 
+/* Last time this worker logged the license state (see below). */
+static time_t acl_license_log_time;
+
 ngx_int_t ngx_http_acl_process_acl_id(ngx_http_request_t* r, int acl_id) {
     ngx_http_acl_dp_func_start(r);
     ngx_int_t ret = ACL_RETURN_ALLOW_NO_RULE; // Allow request as default.
@@ -1945,14 +1948,23 @@ ngx_int_t ngx_http_acl_process_acl_id(ngx_http_request_t* r, int acl_id) {
     }
 
     /* Expired (-2): keep serving last config (order freeze).
-     * Manipulated (-1) / clock rollback (-4): hard fail. */
+     * Manipulated (-1) / clock rollback (-4): hard fail.
+     * Logged at most once a minute per worker: this runs for every ACL id
+     * (up to 9 per request), so per-call logging meant ~9 error-log writes
+     * per request for as long as the license stayed in that state. */
     if (lcf->license_status == -2) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "l7 license expired; continuing with last config");
+        if (ngx_time() - acl_license_log_time >= 60) {
+            acl_license_log_time = ngx_time();
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "l7 license expired; continuing with last config");
+        }
     } else if (lcf->license_status == -1 || lcf->license_status == -4) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "l7 license invalid or manipulated (status=%i)",
-                      lcf->license_status);
+        if (ngx_time() - acl_license_log_time >= 60) {
+            acl_license_log_time = ngx_time();
+            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                          "l7 license invalid or manipulated (status=%i)",
+                          lcf->license_status);
+        }
         return ACL_RETURN_NO_LICENSE;
     }
     

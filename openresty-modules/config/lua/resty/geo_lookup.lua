@@ -1,56 +1,69 @@
--- Shared per-request geo lookup (stored in ngx.ctx).
+-- Shared per-request geo lookup (stored in ngx.ctx), backed by a per-worker
+-- per-IP LRU so repeat clients skip the mmdb walk entirely.
 
 local ngx = ngx
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
 if not ok_mm then
     maxminddb = nil
 end
+local lrucache = require "resty.lrucache"
 
-local _M = { _VERSION = "1.0.0" }
+local CACHE_SIZE = 20000
+local CACHE_TTL = 3600 -- mmdb only changes on reload (new workers anyway)
+local cache = lrucache.new(CACHE_SIZE)
+
+local _M = { _VERSION = "1.1.0" }
+
+local function resolve(ip)
+    local hit = cache:get(ip)
+    if hit then
+        return hit
+    end
+
+    local country, city, isp, asn
+    local ready = maxminddb and maxminddb.initted and maxminddb.initted()
+    if ready then
+        country, city, isp, asn = maxminddb.lookup_fields(ip)
+    end
+
+    local geo = {
+        country = (country and country ~= "") and country or "-",
+        city = (city and city ~= "") and city or "-",
+        isp = (isp and isp ~= "") and isp or "-",
+        asn = asn or false,
+    }
+    -- Do not pin "no data" while the mmdb is not loaded.
+    if ready then
+        cache:set(ip, geo, CACHE_TTL)
+    end
+    return geo
+end
 
 function _M.get(ip)
-    if ngx.ctx._geo then
-        return ngx.ctx._geo.country, ngx.ctx._geo.city, ngx.ctx._geo.isp
-    end
-
-    ip = ip or ngx.var.remote_addr or ""
-    local country = "-"
-    local city = "-"
-    local isp = "-"
-
-    if ip ~= "" and maxminddb and maxminddb.initted and maxminddb.initted() then
-        local c = maxminddb.lookup_iso_code(ip)
-        if c and c ~= "" then
-            country = c
+    local geo = ngx.ctx._geo
+    if not geo then
+        ip = ip or ngx.var.remote_addr or ""
+        if ip == "" then
+            geo = { country = "-", city = "-", isp = "-", asn = false }
         else
-            c = maxminddb.lookup_country and select(1, maxminddb.lookup_country(ip))
-            if c and c ~= "" then
-                country = c
-            end
+            geo = resolve(ip)
         end
-
-        local city_name = maxminddb.lookup_city and select(1, maxminddb.lookup_city(ip))
-        if city_name and city_name ~= "" then
-            city = city_name
-        end
-
-        local isp_name = maxminddb.lookup_isp and maxminddb.lookup_isp(ip)
-        if isp_name and isp_name ~= "" then
-            isp = isp_name
-        end
+        ngx.ctx._geo = geo
     end
-
-    ngx.ctx._geo = {
-        country = country,
-        city = city,
-        isp = isp,
-    }
-
-    return country, city, isp
+    return geo.country, geo.city, geo.isp
 end
 
 function _M.country(ip)
-    return select(1, _M.get(ip))
+    return (_M.get(ip))
+end
+
+--- ASN number for ip (nil when unknown). Not tied to ngx.ctx, so it is safe
+--- for any IP, and shares the LRU with get().
+function _M.asn(ip)
+    if not ip or ip == "" then
+        return nil
+    end
+    return resolve(ip).asn or nil
 end
 
 return _M

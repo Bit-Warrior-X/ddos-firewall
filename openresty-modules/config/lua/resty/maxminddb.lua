@@ -423,6 +423,86 @@ function _M.lookup_isp(ip)
   return res
 end
 
+-- Narrow per-request lookup: one tree walk, then MMDB_aget_value per field,
+-- reading the string straight out of the mmap (no entry-data list malloc, no
+-- full-record decode). Replaces up to 3 separate *_from_ip walks + a full
+-- lookup(). Strings are capped at 63 bytes like the C *_from_ip helpers
+-- (MAX_DATA_CODE_LENGTH - 1) so stats keys stay identical.
+local MAX_STR = 63
+local nl_gai = ffi_new('int[1]')
+local nl_mmdb = ffi_new('int[1]')
+local nl_entry = ffi_new('MMDB_entry_s[1]')
+local nl_data = ffi_new('MMDB_entry_data_s[1]')
+local function nl_path(...)
+  local n = select('#', ...)
+  local strs = { ... }
+  local arr = ffi_new('const char *[?]', n + 1)
+  for i = 1, n do
+    arr[i - 1] = strs[i]
+  end
+  arr[n] = nil
+  -- keep the Lua strings alive with the array
+  return { arr = arr, strs = strs }
+end
+local P_ISO     = nl_path('country', 'iso_code')
+local P_COUNTRY = nl_path('country', 'names', 'en')
+local P_CITY    = nl_path('city', 'names', 'en')
+local P_ISP     = nl_path('traits', 'isp')
+local P_ASN     = nl_path('traits', 'autonomous_system_number')
+
+local function nl_get(entry, path, want_str)
+  nl_entry[0] = entry
+  if maxm.MMDB_aget_value(nl_entry, nl_data, path.arr) ~= MMDB_SUCCESS then
+    return nil
+  end
+  local d = nl_data[0]
+  if not d.has_data then
+    return nil
+  end
+  if want_str then
+    if d.type ~= MMDB_DATA_TYPE_UTF8_STRING then
+      return nil
+    end
+    local len = d.data_size
+    if len > MAX_STR then
+      len = MAX_STR
+    end
+    return ffi_str(d.utf8_string, len)
+  end
+  local t = d.type
+  if t == MMDB_DATA_TYPE_UINT32 then
+    return tonumber(d.uint32)
+  elseif t == MMDB_DATA_TYPE_UINT16 then
+    return tonumber(d.uint16)
+  elseif t == MMDB_DATA_TYPE_INT32 then
+    return tonumber(d.int32)
+  elseif t == MMDB_DATA_TYPE_UINT64 then
+    return tonumber(d.uint64)
+  end
+  return nil
+end
+
+--- Returns country, city, isp, asn; each is nil when absent (also all nil
+--- when the db is not loaded, the IP is invalid or not in the db).
+--- country is iso_code, falling back to country.names.en when missing,
+--- matching geo_lookup's previous two-call behaviour.
+function _M.lookup_fields(ip)
+  if not initted then
+    return nil
+  end
+  local res = maxm.MMDB_lookup_string(mmdb, ip, nl_gai, nl_mmdb)
+  if nl_gai[0] ~= 0 or nl_mmdb[0] ~= MMDB_SUCCESS or not res.found_entry then
+    return nil
+  end
+  local entry = res.entry
+  local country = nl_get(entry, P_ISO, true)
+  if not country or country == "" then
+    country = nl_get(entry, P_COUNTRY, true)
+  end
+  return country, nl_get(entry, P_CITY, true), nl_get(entry, P_ISP, true),
+         nl_get(entry, P_ASN, false)
+end
+
 function _M.lookup(ip)
 
   if not initted then
