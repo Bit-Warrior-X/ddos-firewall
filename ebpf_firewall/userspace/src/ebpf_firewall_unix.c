@@ -1007,7 +1007,11 @@ int init_unix_socket() {
         return -1;
     }
 
-    if (listen(srv_fd, 8) == -1) {
+    /* One request per connection on a single thread: callers (angelos workers,
+     * sparta_cli, sparta_prom) can arrive together, and a non-blocking or
+     * timeout connect() (Python settimeout) on a full AF_UNIX backlog fails
+     * with EAGAIN instead of waiting. */
+    if (listen(srv_fd, 128) == -1) {
         LOG_E("listen");
         return -1;
     }

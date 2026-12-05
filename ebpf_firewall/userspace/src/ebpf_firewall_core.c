@@ -189,34 +189,72 @@ static struct sockaddr_un api_parser_sock_addr;
 
 static int send_message_to_api_parser_direct(const char *message);
 
+/*
+ * Several queued messages go out as one datagram. api_parser's
+ * parse_fifo_message() splits a datagram on its "command:" lines, so the
+ * concatenation is read as the same sequence of commands. During an attack
+ * this is one sendto (and one Python recv/decode) per ~100 block reports
+ * instead of one per IP. The limit stays well under api_parser's
+ * recv(65535) and the default AF_UNIX wmem.
+ */
+#define FIFO_DGRAM_MAX   (32 * 1024)
+#define FIFO_DGRAM_MSGS  256
+
 static void * fifo_sender_worker(void *arg)
 {
     (void)arg;
+    char *dgram = malloc(FIFO_DGRAM_MAX + 1);
 
     while (!exiting) {
-        char *msg = NULL;
+        char *msgs[FIFO_DGRAM_MSGS];
+        size_t lens[FIFO_DGRAM_MSGS];
+        int n = 0;
+        size_t total = 0;
 
         pthread_mutex_lock(&fifo_q_mutex);
         while (!exiting && fifo_q_size == 0) {
             pthread_cond_wait(&fifo_q_cv, &fifo_q_mutex);
         }
 
-        if (fifo_q_size > 0) {
-            msg = fifo_msg_queue[fifo_q_head];
+        while (fifo_q_size > 0 && n < FIFO_DGRAM_MSGS) {
+            char *m = fifo_msg_queue[fifo_q_head];
+            size_t l = strlen(m);
+            /* +1: a separating '\n' may be added after this message. */
+            if (n > 0 && (!dgram || total + l + 1 > FIFO_DGRAM_MAX))
+                break;
             fifo_msg_queue[fifo_q_head] = NULL;
             fifo_q_head = (fifo_q_head + 1) % FIFO_MSG_QUEUE_CAPACITY;
             fifo_q_size--;
+            msgs[n] = m;
+            lens[n] = l;
+            n++;
+            total += l + 1;
         }
         pthread_mutex_unlock(&fifo_q_mutex);
 
-        if (!msg) {
+        if (n == 0) {
             continue;
         }
 
-        (void)send_message_to_api_parser_direct(msg);
-        free(msg);
+        if (n == 1 || !dgram) {
+            for (int i = 0; i < n; i++)
+                (void)send_message_to_api_parser_direct(msgs[i]);
+        } else {
+            size_t off = 0;
+            for (int i = 0; i < n; i++) {
+                memcpy(dgram + off, msgs[i], lens[i]);
+                off += lens[i];
+                if (lens[i] == 0 || msgs[i][lens[i] - 1] != '\n')
+                    dgram[off++] = '\n';
+            }
+            dgram[off] = '\0';
+            (void)send_message_to_api_parser_direct(dgram);
+        }
+        for (int i = 0; i < n; i++)
+            free(msgs[i]);
     }
 
+    free(dgram);
     return NULL;
 }
 

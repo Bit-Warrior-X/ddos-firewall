@@ -5,13 +5,21 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 
 #include <microhttpd.h>
 #include <prom.h>
 #include <promhttp.h>
 
 #define LISTEN_PORT 9115
-#define CLI_CMD     "/usr/local/share/dorian/sparta/bin/sparta_cli STATS_FW"
+/* Same control socket sparta_cli talks to (common.h SOCK_PATH). Asking it
+ * directly saves a fork + /bin/sh + sparta_cli exec (and its config-file parse)
+ * every second; the request and the reply line are unchanged. */
+#define SPARTA_SOCK_PATH "/tmp/ebpf_fw.sock"
+#define SPARTA_SOCK_TIMEOUT_S 2
 
 // Gauges for each protocol: received & passed
 static prom_gauge_t *g_SYN_recv,    *g_SYN_pass;
@@ -110,12 +118,42 @@ static void register_metrics(void) {
     NEW_PKT_METRIC(PKT_GRE);
 }
 
-static void fetch_and_update_metrics(void) {
-    FILE *fp = popen(CLI_CMD, "r");
-    if (!fp) return;
+/* Sends one command line and reads the first reply line into buf.
+ * Returns 0 on success. */
+static int sparta_request_line(const char *cmd, char *buf, size_t bufsz) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
 
-    char buf[512];
-    if (fgets(buf, sizeof(buf), fp)) {
+    struct timeval tv = { .tv_sec = SPARTA_SOCK_TIMEOUT_S, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    strncpy(addr.sun_path, SPARTA_SOCK_PATH, sizeof addr.sun_path - 1);
+    size_t clen = strlen(cmd);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        write(fd, cmd, clen) != (ssize_t)clen) {
+        close(fd);
+        return -1;
+    }
+
+    size_t len = 0;
+    while (len < bufsz - 1) {
+        ssize_t n = read(fd, buf + len, bufsz - 1 - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        if (memchr(buf, '\n', len)) break;
+    }
+    close(fd);
+    buf[len] = '\0';
+    return len ? 0 : -1;
+}
+
+static void fetch_and_update_metrics(void) {
+    char buf[2048];
+    if (sparta_request_line("STATS_FW\n", buf, sizeof(buf)) == 0) {
         // e.g. "OK SYN:1/1 ACK:5/5 …"
         char *token = strtok(buf, " \n");
         while (token) {
@@ -165,7 +203,6 @@ static void fetch_and_update_metrics(void) {
             token = strtok(NULL, " \n");
         }
     }
-    pclose(fp);
 }
 
 int main(void) {

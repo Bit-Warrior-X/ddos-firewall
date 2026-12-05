@@ -2245,7 +2245,11 @@ int FUNC_NAME(struct xdp_md *ctx) {                                             
     if (USE_CONNTRACK) {                                                                      \
         int ihl2 = ip->ihl * 4;                                                              \
         struct tcphdr *tcp2 = (void *)ip + ihl2;                                              \
-        if ((void*)(tcp2 + 1) <= data_end) {                                                  \
+        /* xdp_main already probed tcp_established_map for every non-SYN TCP packet       \
+         * except PSH+ACK (skipped there during STOMP/HANDSHAKE attacks) and passed       \
+         * hits, so for those packets this second probe always missed. */                \
+        if ((void*)(tcp2 + 1) <= data_end &&                                                  \
+            (tcp2->syn || (tcp2->psh && tcp2->ack && !tcp2->rst))) {                          \
             if (is_tcp_established(src_ip, tcp2->source)) {                                   \
                 COUNT_PKT                                                                     \
                 return XDP_PASS;                                                              \
