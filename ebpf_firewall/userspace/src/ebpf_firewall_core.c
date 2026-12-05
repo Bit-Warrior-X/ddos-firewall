@@ -1559,8 +1559,12 @@ static void * fixed_ip_ringbuf_poll_worker(void * arg)
          * adaptive wakeup of a following record; a bounded timeout drains both (<=100ms). */
         err = ring_buffer__poll(fixed_ip_ringbuf, 100 /* ms */);
         if (err == -EINTR) {
+            /* EINTR is not a shutdown request: SIGINT/SIGTERM set `exiting` in
+             * sig_handler and the loop condition sees it. epoll_wait also returns
+             * EINTR on ptrace attach (strace/gdb) or SIGSTOP/SIGCONT, which used to
+             * tear the daemon down and detach XDP. */
             err = 0;
-            break;
+            continue;
         }
         
         if (err < 0) {
@@ -2146,8 +2150,12 @@ int main(int argc, char **argv) {
     while (!exiting) {
         err = ring_buffer__poll(ringbuf, -1 /* block */);
         if (err == -EINTR) {
+            /* EINTR is not a shutdown request: SIGINT/SIGTERM set `exiting` in
+             * sig_handler and the loop condition sees it. epoll_wait also returns
+             * EINTR on ptrace attach (strace/gdb) or SIGSTOP/SIGCONT, which used to
+             * tear the daemon down and detach XDP. */
             err = 0;
-            break;
+            continue;
         }
         if (err < 0) {
             LOG_E( "Error polling ring buffer: %d\n", err);
