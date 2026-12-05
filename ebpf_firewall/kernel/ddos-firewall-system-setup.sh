@@ -7,8 +7,8 @@
 #       [--spread-nic-processing] [--keep-irqbalance] [--irq-affinity-numa-local] [--high-pps-softnet]
 #
 # What this script already does (high-PPS oriented):
-#   • Bond slaves: max RX/TX rings, GRO/LRO off (XDP-friendly), rxhash on, ntuple on (best-effort),
-#     RX coalesce rx-usecs=0 / rx-frames=32, ethtool -X equal <queue-count> for RSS spread.
+#   • Bond slaves: max RX/TX rings, LRO/HW-GRO off (GRO on unless attach_mode=generic), rxhash on,
+#     ntuple on (best-effort), adaptive RX coalescing, ethtool -X equal <queue-count> for RSS spread.
 #   • --spread-nic-processing: stop irqbalance; pin each mlx5 MSI-X IRQ to CPUs (PCI BDF match,
 #     mlx5_comp* order); optional RPS/XPS on slaves (NUMA-local CPU mask).
 #   • Sysctl: large netdev_max_backlog, netdev_budget / budget_usecs, conntrack sizing, TCP/rmem, etc.
@@ -352,24 +352,41 @@ else
             fi
         fi
 
-        # Offload settings — disable features that break per-packet XDP processing
-        # GRO aggregates packets before XDP → breaks rate counters
-        run ethtool -K "$NIC" gro off 2>/dev/null || true
-        # LRO same problem as GRO
+        # Offload settings
+        # Software GRO stays ON: driver-mode XDP runs on each raw frame in the NAPI
+        # poll *before* napi_gro_receive(), so GRO never hides packets from XDP or
+        # its rate counters. Turning it off only makes the stack process every MSS
+        # segment of legitimate TCP individually (more CPU on the pass path).
+        # Exception: attach_mode=generic (SKB-mode XDP) runs after GRO, so there GRO
+        # must stay off for per-packet counters to be correct.
+        FW_CFG="${EBPF_FIREWALL_XDP_CONFIG:-/usr/local/share/dorian/sparta/firewall.config}"
+        FW_ATTACH_MODE=$(sed -n 's/^[[:space:]]*attach_mode[[:space:]]*=[[:space:]]*\([a-z]*\).*/\1/p' "$FW_CFG" 2>/dev/null | tail -n1 || true)
+        if [ "$FW_ATTACH_MODE" = "generic" ]; then
+            run ethtool -K "$NIC" gro off 2>/dev/null || true
+        else
+            run ethtool -K "$NIC" gro on 2>/dev/null || true
+        fi
+        # LRO and hardware GRO merge frames in the NIC, i.e. before XDP sees them:
+        # keep both off (most drivers refuse native XDP with LRO enabled anyway).
         run ethtool -K "$NIC" lro off 2>/dev/null || true
+        run ethtool -K "$NIC" rx-gro-hw off 2>/dev/null || true
         # TSO/GSO are TX-side — safe to leave on (XDP_TX benefits from them)
         # rx-vlan-offload: leave on unless causing issues
 
-        # --- Interrupt coalescing (lower latency / faster RX refill; more IRQ load) ---
-        # mlx5: rx-usecs 0 + small rx-frames reduces batching vs defaults like 8µs/128 frames.
-        # Turn off adaptive RX if driver allows (can batch too aggressively for steady high PPS + XDP)
-        run ethtool -C "$NIC" adaptive-rx off 2>/dev/null || true
-        if run ethtool -C "$NIC" rx-usecs 0 rx-frames 32 2>/dev/null; then
-            log_ok "RX coalesce: adaptive-rx off (best effort), rx-usecs=0 rx-frames=32"
-        elif run ethtool -C "$NIC" rx-usecs 0 2>/dev/null; then
-            log_ok "RX coalesce: rx-usecs=0 (rx-frames not set on this driver)"
+        # --- Interrupt coalescing ---
+        # rx-usecs 0 means one interrupt per packet when idle-ish and the smallest
+        # NAPI batches under load: at flood PPS that is pure IRQ/softirq overhead and
+        # less XDP batching (fewer packets per poll, more ringbuf/map cache misses).
+        # Prefer adaptive RX (DIM), which drops to low latency when traffic is light
+        # and coalesces under a flood. Fall back to a small fixed value.
+        if run ethtool -C "$NIC" adaptive-rx on 2>/dev/null; then
+            log_ok "RX coalesce: adaptive-rx on"
+        elif run ethtool -C "$NIC" rx-usecs 8 rx-frames 64 2>/dev/null; then
+            log_ok "RX coalesce: adaptive-rx unsupported, rx-usecs=8 rx-frames=64"
+        elif run ethtool -C "$NIC" rx-usecs 8 2>/dev/null; then
+            log_ok "RX coalesce: adaptive-rx unsupported, rx-usecs=8"
         else
-            log_warn "Could not set RX coalesce on $NIC (driver may use fixed or adaptive-only)"
+            log_warn "Could not set RX coalesce on $NIC (driver may use fixed coalescing)"
         fi
 
         # --- n-tuple / flow director (hardware steering hooks; many mlx5 parts show [fixed] off) ---
@@ -382,7 +399,7 @@ else
         # Enable RX flow hashing for multi-queue distribution (RSS input side)
         run ethtool -K "$NIC" rxhash on 2>/dev/null || true
 
-        log_ok "GRO/LRO off, rxhash on"
+        log_ok "GRO on, LRO/HW-GRO off, rxhash on"
 
         # --- RSS indirection: spread flows evenly across all RX queues ---
         QUEUES=$(nic_rx_queue_count "$NIC")

@@ -79,14 +79,6 @@ struct {
     __type(value, struct blocked_drop_stat);
 } blocked_drop_stats SEC(".maps");
 
-/* (src_ip << 16 | src_port) -> last SYN ISN, to skip SYN retransmissions. */
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, MAP_SIZE_LARGE);
-    __type(key, __u64);
-    __type(value, __u32);
-} blocked_syn_seen SEC(".maps");
-
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 256 * 1024);
@@ -432,13 +424,19 @@ static __always_inline void count_valid_pass(__u32 reason)
         *c += 1;
 }
 
-/* Prefer kernel socket table when available; fall back to conntrack mirror (C2).
+/* Conntrack mirror first (one O(1) hash lookup), then the kernel socket table.
+ * The verdict is the OR of both, so the order only changes which pass reason is
+ * counted for flows present in both (now MIRROR instead of SOCKET); the costlier
+ * bpf_skc_lookup_tcp + bpf_sk_release now runs only on mirror misses.
  * bpf_skc_lookup_tcp falls back to the listener for any open port, so a LISTEN
  * match proves nothing about the 4-tuple — only established / request / timewait do.
  * Returns PASS_REASON_SOCKET + 1 / PASS_REASON_MIRROR + 1, or 0 when out of state. */
 static __always_inline __u8 tcp_flow_valid(struct xdp_md *ctx, struct iphdr *iph,
                                            struct tcphdr *tcph)
 {
+    if (is_tcp_established(iph->saddr, tcph->source))
+        return PASS_REASON_MIRROR + 1;
+
     struct bpf_sock_tuple tuple = {};
     tuple.ipv4.saddr = iph->saddr;
     tuple.ipv4.daddr = iph->daddr;
@@ -452,7 +450,7 @@ static __always_inline __u8 tcp_flow_valid(struct xdp_md *ctx, struct iphdr *iph
         if (state != BPF_TCP_LISTEN)
             return PASS_REASON_SOCKET + 1;
     }
-    return is_tcp_established(iph->saddr, tcph->source) ? PASS_REASON_MIRROR + 1 : 0;
+    return 0;
 }
 
 static __always_inline __u64 attack_req_id_for_reason(__u16 reason)
@@ -625,12 +623,15 @@ static __always_inline void count_blocked_drop(__u32 src_ip, __u64 bytes, __u64 
     st->last_ns = now;
 
     if (tcp && tcp->syn && !tcp->ack) {
-        __u64 k = ((__u64)src_ip << 16) | tcp->source;
-        __u32 seq = tcp->seq;
-        __u32 *prev = bpf_map_lookup_elem(&blocked_syn_seen, &k);
-        if (!prev || *prev != seq) {
+        /* Retransmission dedupe inside the entry (no second map, no LRU insert
+         * per spoofed-port SYN). Racy across CPUs by design: worst case a
+         * retransmit is counted again or a new SYN is missed. */
+        __u16 sport = tcp->source;
+        __u64 tag = ((__u64)sport << 32) | (__u32)tcp->seq;
+        __u32 slot = (__u32)sport & (BLOCKED_SYN_SLOTS - 1);
+        if (st->syn_seen[slot] != tag) {
+            st->syn_seen[slot] = tag;
             __sync_fetch_and_add(&st->conn_attempts, 1);
-            bpf_map_update_elem(&blocked_syn_seen, &k, &seq, BPF_ANY);
         }
     }
 }
@@ -1114,8 +1115,13 @@ static __always_inline int rate_win_over(struct rate_win *w, __u64 now, __u32 li
         w->last_ts = now;
         return 0;
     }
-    /* Shared across CPUs (dst_class_rate is per destination): a plain += loses
-     * updates on exactly the hottest keys. */
+    /* Once over the limit the verdict cannot change until the window resets, so
+     * stop writing: during a flood the entry (dst_class_rate is one line per
+     * destination, hit by every CPU) becomes read-mostly instead of bouncing on a
+     * locked add per packet. Below the limit keep the atomic, a plain += loses
+     * updates on exactly the hottest keys. count saturates near limit + nr_cpus. */
+    if (w->count > limit)
+        return 1;
     __sync_fetch_and_add(&w->count, 1);
     return w->count > limit;
 }
@@ -1178,6 +1184,8 @@ static __always_inline int conn_win_over(void *map, __u32 key, __u64 now,
         w->last_ts = now;
         return 0;
     }
+    if (w->count > cap)   /* saturated: read-only until the window resets */
+        return 1;
     __sync_fetch_and_add(&w->count, 1);
     return w->count > cap;
 }
@@ -1348,36 +1356,50 @@ static __always_inline __u16 tcp_payload_bytes(struct iphdr *iph, struct tcphdr 
 }
 
 /* Exclusive class for one IPv4 packet. Also emits invalid_* counters when
- * stage-0 anomalies are visible (instrumentation only — drops unchanged). */
+ * stage-0 anomalies are visible (instrumentation only — drops unchanged).
+ * *hdr_bad is set to 1 for the header checks stage 0 drops on (ihl < 5, bad
+ * tot_len, and for a bounds-checked TCP header: doff < 5 or non-first fragment),
+ * so xdp_main does not repeat them. */
 static __always_inline __u8 det_classify_and_invalid(
     struct iphdr *iph, void *l4, void *data_end, __u8 have_tcp,
     __u8 tcp_syn, __u8 tcp_ack, __u8 tcp_fin, __u8 tcp_rst,
-    __u8 tcp_psh, __u8 tcp_urg)
+    __u8 tcp_psh, __u8 tcp_urg, __u8 *hdr_bad)
 {
     __u32 dst = iph->daddr;
     __u32 src = iph->saddr;
+    __u8 tcp_hdr_ok = have_tcp && l4 && (void *)((struct tcphdr *)l4 + 1) <= data_end;
 
-    if (iph->ihl < 5)
+    *hdr_bad = 0;
+    if (iph->ihl < 5) {
         invalid_count(dst, INVALID_BAD_IHL);
+        *hdr_bad = 1;
+    }
     if (src == dst)
         invalid_count(dst, INVALID_LAND);
+
+    /* N4: tot_len must fit remaining frame from L3 start. */
+    __u8 bad_totlen;
+    {
+        __u32 avail = (__u32)((long)data_end - (long)(void *)iph);
+        __u16 tot = bpf_ntohs(iph->tot_len);
+        bad_totlen = tot < sizeof(*iph) || tot > avail;
+    }
+    if (bad_totlen)
+        *hdr_bad = 1;
+
     {
         __u16 frag_off_host = bpf_ntohs(iph->frag_off);
         if (frag_off_host & 0x1FFF) {
             if (iph->protocol == IPPROTO_TCP)
                 invalid_count(dst, INVALID_TCP_FRAG);
+            if (tcp_hdr_ok)
+                *hdr_bad = 1;
             /* Exclusive FRAG class for rate (stage0 still drops TCP frags). */
             return DET_CLASS_FRAG;
         }
     }
-    {
-        /* N4: tot_len must fit remaining frame from L3 start. */
-        void *l3 = (void *)iph;
-        __u32 avail = (__u32)((long)data_end - (long)l3);
-        __u16 tot = bpf_ntohs(iph->tot_len);
-        if (tot < sizeof(*iph) || tot > avail)
-            invalid_count(dst, INVALID_BAD_TOTLEN);
-    }
+    if (bad_totlen)
+        invalid_count(dst, INVALID_BAD_TOTLEN);
 
     if (iph->protocol == IPPROTO_ICMP)
         return DET_CLASS_ICMP;
@@ -1391,8 +1413,10 @@ static __always_inline __u8 det_classify_and_invalid(
     struct tcphdr *tcph = l4;
     if ((void *)(tcph + 1) > data_end)
         return DET_CLASS_OTHER;
-    if (tcph->doff < 5)
+    if (tcph->doff < 5) {
         invalid_count(dst, INVALID_BAD_DOFF);
+        *hdr_bad = 1;
+    }
 
     __u8 flags = 0;
     if (tcp_fin) flags |= 0x01;
@@ -1687,9 +1711,10 @@ int xdp_main(struct xdp_md *ctx) {
     __u32 dst_ip = iph->daddr;
 
     /* Phase 1 H2/M6: count {dst,class} before any verdict, including whitelist. */
+    __u8 hdr_bad = 0;
     __u8 dclass = det_classify_and_invalid(
         iph, l4, data_end, have_tcp,
-        tcp_syn, tcp_ack, tcp_fin, tcp_rst, tcp_psh, tcp_urg);
+        tcp_syn, tcp_ack, tcp_fin, tcp_rst, tcp_psh, tcp_urg, &hdr_bad);
     det_count(dst_ip, dclass, packet_size);
 
     __u8 *whitelisted = bpf_map_lookup_elem(&allowed_ips, &src_ip);
@@ -1712,37 +1737,27 @@ int xdp_main(struct xdp_md *ctx) {
             traffic_stats->blocked_traffic += packet_size;
             return XDP_DROP;
         }
-        struct event evt = {0};
-        evt.time = now; evt.srcip = src_ip; evt.reason = EVENT_IP_BLOCK_END;
-        bpf_ringbuf_output(&ring_buf_events, &evt, sizeof(evt), 0);
-        bpf_map_delete_elem(&blocked_ips, &src_ip);
+        /* Lazy expiry. Only whoever actually deletes the entry reports BLOCK_END
+         * (other CPUs racing here, or the userspace sweeper, get -ENOENT), so the
+         * event is emitted once per expiry. */
+        if (bpf_map_delete_elem(&blocked_ips, &src_ip) == 0) {
+            struct event evt = {0};
+            evt.time = now; evt.srcip = src_ip; evt.reason = EVENT_IP_BLOCK_END;
+            bpf_ringbuf_output(&ring_buf_events, &evt, sizeof(evt), 0);
+        }
     }
 
     /* Stage 0: always-on drops (land, flag anomalies, bad lens, TCP frags, SYN+data). */
     {
-        __u8 stage0 = 0;
+        /* ihl / tot_len / doff / TCP-fragment checks were done once in
+         * det_classify_and_invalid (hdr_bad). */
+        __u8 stage0 = hdr_bad;
         if (src_ip == dst_ip || dclass == DET_CLASS_SOCKET)
             stage0 = 1;
-        if (iph->ihl < 5)
+        if (!stage0 && tcp_syn && !tcp_ack && have_tcp && l4 &&
+            (void *)((struct tcphdr *)l4 + 1) <= data_end &&
+            tcp_payload_bytes(iph, (struct tcphdr *)l4) > 0)
             stage0 = 1;
-        {
-            __u32 avail = (__u32)((long)data_end - (long)(void *)iph);
-            __u16 tot = bpf_ntohs(iph->tot_len);
-            if (tot < sizeof(*iph) || tot > avail)
-                stage0 = 1;
-        }
-        if (have_tcp && l4 && (void *)((struct tcphdr *)l4 + 1) <= data_end) {
-            struct tcphdr *t0 = l4;
-            if (t0->doff < 5)
-                stage0 = 1;
-            {
-                __u16 frag_off_host = bpf_ntohs(iph->frag_off);
-                if (frag_off_host & 0x1FFF)
-                    stage0 = 1;
-            }
-            if (tcp_syn && !tcp_ack && tcp_payload_bytes(iph, t0) > 0)
-                stage0 = 1;
-        }
         if (stage0) {
             count_drop_invalid();
             traffic_stats->blocked_traffic += packet_size;
@@ -2039,23 +2054,9 @@ int xdp_parse_syn(struct xdp_md *ctx) {
     __u32 dst_ip = ip->daddr;
     key = 0;
 
-
-    __u8 *whitelisted = bpf_map_lookup_elem(&allowed_ips, &src_ip);
-    if (whitelisted)
-        return XDP_PASS;
-
-    __u64 *blocked_exp = bpf_map_lookup_elem(&blocked_ips, &src_ip);
-    if (blocked_exp) {
-        if (now < *blocked_exp) {
-            count_blocked_drop(src_ip, packet_size, now, tcp);
-            traffic_stats->blocked_traffic += packet_size;
-            return XDP_DROP;
-        }
-        struct event evt = {0};
-        evt.time = now; evt.srcip = src_ip; evt.reason = EVENT_IP_BLOCK_END;
-        bpf_ringbuf_output(&ring_buf_events, &evt, sizeof(evt), 0);
-        bpf_map_delete_elem(&blocked_ips, &src_ip);
-    }
+    /* No allowed_ips / blocked_ips lookups here: this program is only entered via
+     * prog_array slot 0 from xdp_main, after its whitelist pass and blocklist
+     * drop/expiry for this same packet (the only XDP program attached). */
 
     if (!is_geo_allowed(src_ip)) {
         traffic_stats->blocked_traffic += packet_size;

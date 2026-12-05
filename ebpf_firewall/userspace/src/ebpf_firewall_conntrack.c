@@ -32,7 +32,8 @@
   */
  #define CT_TCP_FLAG_SEEN_SYN  0x10
  
- static struct nfct_handle *h = NULL;
+ static struct nfct_handle *h = NULL;    /* live events (UPDATE + DESTROY, TCP only) */
+ static struct nfct_handle *dh = NULL;   /* initial / recovery table dumps */
  extern volatile sig_atomic_t exiting;
  extern struct global_firewall_config global_fw_config;
  
@@ -105,42 +106,193 @@ static pthread_mutex_t conn_count_lock = PTHREAD_MUTEX_INITIALIZER;
  }
  
 
-/* tcp_established_map key: low 32 bits = IP, upper = port (see make_established_key). */
-static void established_map_remove_all_for_ip(int est_fd, __u32 ip_net_order)
+static int cmp_u32(const void *a, const void *b)
 {
-    if (est_fd < 0)
-        return;
+    __u32 x = *(const __u32 *)a, y = *(const __u32 *)b;
+    return (x > y) - (x < y);
+}
 
-    /* One pass, then delete: restarting the walk after every delete made this
-     * O(entries x connections of the IP). */
-    size_t cap = 64, cnt = 0;
+#define EST_WALK_BATCH 4096
+
+/*
+ * Collect every tcp_established_map key whose IP (low 32 bits, see
+ * make_established_key) is in the sorted ips[]. Uses bpf_map_lookup_batch
+ * (4096 keys per syscall) and falls back to get_next_key if unsupported.
+ * Returns the number of keys stored in *out (caller frees), or 0.
+ */
+static size_t established_collect_for_ips(int est_fd, const __u32 *ips, size_t n,
+                                          __u64 **out)
+{
+    size_t cap = 1024, cnt = 0;
     __u64 *victims = malloc(cap * sizeof(*victims));
-    __u64 key, next_key;
-    int has = victims && bpf_map_get_next_key(est_fd, NULL, &next_key) == 0;
-    while (has) {
-        key = next_key;
-        if ((__u32)key == ip_net_order) {
+    __u64 *bkeys = malloc(EST_WALK_BATCH * sizeof(*bkeys));
+    __u8 *bvals = malloc(EST_WALK_BATCH);   /* value is __u8 */
+    *out = NULL;
+    if (!victims || !bkeys || !bvals)
+        goto done;
+
+    int use_batch = 1;
+    __u32 tok = 0;
+    int has_tok = 0;
+    for (;;) {
+        __u32 got = EST_WALK_BATCH;
+        __u32 out_tok = 0;
+        DECLARE_LIBBPF_OPTS(bpf_map_batch_opts, bopts);
+        int err = bpf_map_lookup_batch(est_fd, has_tok ? &tok : NULL, &out_tok,
+                                       bkeys, bvals, &got, &bopts);
+        int eno = err ? (err < 0 ? -err : errno) : 0;
+        if (err && eno != ENOENT) {
+            use_batch = 0;
+            cnt = 0;   /* restart with the slow walk */
+            break;
+        }
+        for (__u32 i = 0; i < got; i++) {
+            __u32 ip = (__u32)bkeys[i];
+            if (!bsearch(&ip, ips, n, sizeof(*ips), cmp_u32))
+                continue;
             if (cnt == cap) {
                 __u64 *grown = realloc(victims, cap * 2 * sizeof(*victims));
                 if (!grown)
-                    break;
+                    goto done;
                 victims = grown;
                 cap *= 2;
             }
-            victims[cnt++] = key;
+            victims[cnt++] = bkeys[i];
         }
-        has = bpf_map_get_next_key(est_fd, &key, &next_key) == 0;
+        if (eno == ENOENT || got == 0)
+            break;
+        tok = out_tok;
+        has_tok = 1;
     }
+
+    if (!use_batch) {
+        __u64 key, next_key;
+        int has = bpf_map_get_next_key(est_fd, NULL, &next_key) == 0;
+        while (has) {
+            key = next_key;
+            __u32 ip = (__u32)key;
+            if (bsearch(&ip, ips, n, sizeof(*ips), cmp_u32)) {
+                if (cnt == cap) {
+                    __u64 *grown = realloc(victims, cap * 2 * sizeof(*victims));
+                    if (!grown)
+                        break;
+                    victims = grown;
+                    cap *= 2;
+                }
+                victims[cnt++] = key;
+            }
+            has = bpf_map_get_next_key(est_fd, &key, &next_key) == 0;
+        }
+    }
+
+done:
+    free(bkeys);
+    free(bvals);
+    if (cnt == 0) {
+        free(victims);
+        return 0;
+    }
+    *out = victims;
+    return cnt;
+}
+
+static void established_remove_for_ips(int est_fd, const __u32 *ips_sorted, size_t n)
+{
+    if (est_fd < 0 || n == 0)
+        return;
+    __u64 *victims = NULL;
+    size_t cnt = established_collect_for_ips(est_fd, ips_sorted, n, &victims);
+    /* Per-key delete: entries may vanish meanwhile (LRU / conntrack DESTROY),
+     * and bpf_map_delete_batch aborts at the first missing key. */
     for (size_t i = 0; i < cnt; i++)
         bpf_map_delete_elem(est_fd, &victims[i]);
     free(victims);
+}
+
+/*
+ * Single-IP blocks (API, nginx, connection limit) are coalesced: the IP is
+ * queued and a worker clears tcp_established_map for everything queued in the
+ * last ~1 s with one batched walk, instead of one full walk per block.
+ * The delay is harmless: XDP checks blocked_ips before the established fast
+ * path, and event_cb does not re-add blocked sources.
+ */
+#define EST_CLEAR_QUEUE_MAX (1U << 20)
+static pthread_mutex_t est_clear_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t est_clear_cond = PTHREAD_COND_INITIALIZER;
+static __u32 *est_clear_q;
+static size_t est_clear_n, est_clear_cap;
+static int est_clear_fd = -1;
+static int est_clear_started;
+
+static void *est_clear_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&est_clear_lock);
+        while (est_clear_n == 0)
+            pthread_cond_wait(&est_clear_cond, &est_clear_lock);
+        pthread_mutex_unlock(&est_clear_lock);
+
+        sleep(1);   /* let a burst of blocks accumulate */
+
+        pthread_mutex_lock(&est_clear_lock);
+        __u32 *q = est_clear_q;
+        size_t n = est_clear_n;
+        int fd = est_clear_fd;
+        est_clear_q = NULL;
+        est_clear_n = est_clear_cap = 0;
+        pthread_mutex_unlock(&est_clear_lock);
+
+        if (q && n) {
+            qsort(q, n, sizeof(*q), cmp_u32);
+            established_remove_for_ips(fd, q, n);
+        }
+        free(q);
+    }
+    return NULL;
+}
+
+/* Returns 0 if queued, -1 if the caller must clear synchronously. */
+static int est_clear_enqueue(int est_fd, __u32 ip)
+{
+    int rc = -1;
+    pthread_mutex_lock(&est_clear_lock);
+    if (!est_clear_started) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, est_clear_worker, NULL) == 0) {
+            pthread_detach(t);
+            est_clear_started = 1;
+        } else {
+            est_clear_started = -1;
+        }
+    }
+    if (est_clear_started == 1 && (est_clear_fd < 0 || est_clear_fd == est_fd)) {
+        if (est_clear_n == est_clear_cap && est_clear_cap < EST_CLEAR_QUEUE_MAX) {
+            size_t ncap = est_clear_cap ? est_clear_cap * 2 : 256;
+            __u32 *g = realloc(est_clear_q, ncap * sizeof(*g));
+            if (g) {
+                est_clear_q = g;
+                est_clear_cap = ncap;
+            }
+        }
+        if (est_clear_n < est_clear_cap) {
+            est_clear_fd = est_fd;
+            est_clear_q[est_clear_n++] = ip;
+            pthread_cond_signal(&est_clear_cond);
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&est_clear_lock);
+    return rc;
 }
 
 void clear_tracked_tcp_state_for_blocked_ip(int tcp_established_fd,
                                             int tcp_connection_map_fd,
                                             __u32 ip_net_order)
 {
-    established_map_remove_all_for_ip(tcp_established_fd, ip_net_order);
+    if (tcp_established_fd >= 0 &&
+        est_clear_enqueue(tcp_established_fd, ip_net_order) != 0)
+        established_remove_for_ips(tcp_established_fd, &ip_net_order, 1);
 
     if (tcp_connection_map_fd >= 0) {
         pthread_mutex_lock(&conn_count_lock);
@@ -152,12 +304,6 @@ void clear_tracked_tcp_state_for_blocked_ip(int tcp_established_fd,
      * delete by source address alone (NFCT_Q_DESTROY needs the full tuple). */
 }
 
-static int cmp_u32(const void *a, const void *b)
-{
-    __u32 x = *(const __u32 *)a, y = *(const __u32 *)b;
-    return (x > y) - (x < y);
-}
-
 void clear_tracked_tcp_state_for_blocked_ips(int tcp_established_fd,
                                              int tcp_connection_map_fd,
                                              __u32 *ips_net_order, size_t n)
@@ -167,33 +313,7 @@ void clear_tracked_tcp_state_for_blocked_ips(int tcp_established_fd,
 
     qsort(ips_net_order, n, sizeof(*ips_net_order), cmp_u32);
 
-    if (tcp_established_fd >= 0) {
-        /* Collect first: deleting while iterating restarts get_next_key. */
-        size_t cap = 1024, cnt = 0;
-        __u64 *victims = malloc(cap * sizeof(*victims));
-        __u64 key, next_key;
-        int has = victims && bpf_map_get_next_key(tcp_established_fd, NULL, &next_key) == 0;
-
-        while (has) {
-            key = next_key;
-            __u32 ip = (__u32)key;
-            if (bsearch(&ip, ips_net_order, n, sizeof(*ips_net_order), cmp_u32)) {
-                if (cnt == cap) {
-                    __u64 *grown = realloc(victims, cap * 2 * sizeof(*victims));
-                    if (!grown)
-                        break;
-                    victims = grown;
-                    cap *= 2;
-                }
-                victims[cnt++] = key;
-            }
-            has = bpf_map_get_next_key(tcp_established_fd, &key, &next_key) == 0;
-        }
-
-        for (size_t i = 0; i < cnt; i++)
-            bpf_map_delete_elem(tcp_established_fd, &victims[i]);
-        free(victims);
-    }
+    established_remove_for_ips(tcp_established_fd, ips_net_order, n);
 
     for (size_t i = 0; i < n; i++) {
         if (tcp_connection_map_fd >= 0) {
@@ -350,20 +470,15 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
       * This prevents blocked IPs from getting established-connection fast-path
       * treatment in the XDP handlers.
       */
-     if (is_ip_blocked(orig_sip) || is_ip_blocked(repl_sip)) {
-         /* If this is a DESTROY event, still clean up any stale map entries */
-         if (type == NFCT_T_DESTROY) {
-             established_map_del(orig_sip, orig_sport);
-             established_map_del(repl_sip, repl_sport);
-         }
-         return NFCT_CB_CONTINUE;
-     }
- 
      if (type == NFCT_T_NEW || type == NFCT_T_UPDATE) {
          /* nf_conntrack_tcp_loose picks up a raw PSH+ACK as ESTABLISHED.
           * xdp_main would then skip STOMP/HANDSHAKE for that flow, so the
-          * attack counter stays far below the PSH+ACK flag count. */
+          * attack counter stays far below the PSH+ACK flag count.
+          * Checked before is_ip_blocked: it only reads attrs already parsed,
+          * while is_ip_blocked costs two bpf() syscalls; both just return. */
          if (!conntrack_saw_syn(ct))
+             return NFCT_CB_CONTINUE;
+         if (is_ip_blocked(orig_sip) || is_ip_blocked(repl_sip))
              return NFCT_CB_CONTINUE;
 
          /*
@@ -390,6 +505,12 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
      }
  
      if (type == NFCT_T_DESTROY) {
+         if (is_ip_blocked(orig_sip) || is_ip_blocked(repl_sip)) {
+             /* Blocked: clean up stale map entries, do not touch the counter. */
+             established_map_del(orig_sip, orig_sport);
+             established_map_del(repl_sip, repl_sport);
+             return NFCT_CB_CONTINUE;
+         }
          __u64 key_orig = make_established_key(orig_sip, orig_sport);
          __u8 val;
          int was_tracked = (bpf_map_lookup_elem(established_map_fd, &key_orig, &val) == 0);
@@ -454,7 +575,7 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
                          current_buf_size *= 2;
                          set_socket_buffer_size(nfctfd, current_buf_size);
                      }
-                     if (nfct_query(handle, NFCT_Q_DUMP, &ct_family) < 0) {
+                     if (nfct_query(dh ? dh : handle, NFCT_Q_DUMP, &ct_family) < 0) {
                          LOG_E("Recovery dump failed: %s\n", strerror(errno));
                      } else {
                          LOG_D("Recovery sync successful\n");
@@ -569,23 +690,49 @@ void conntrack_prepare_start(void)
      LOG_D("Initializing conntrack map(%d,%d,%d)\n",
            tcp_established_fd, tcp_connection_fd, block_ips_fd);
  
-     h = nfct_open(CONNTRACK, NFCT_ALL_CT_GROUPS);
+     /* Events: no NEW group. event_cb only acts on ESTABLISHED (reached by an
+      * UPDATE after the handshake; a NEW carrying ESTABLISHED is a loose
+      * mid-stream pickup, which conntrack_saw_syn rejects) and on DESTROY.
+      * Without a NEW listener ctnetlink does not even build those messages. */
+     h = nfct_open(CONNTRACK, NF_NETLINK_CONNTRACK_UPDATE | NF_NETLINK_CONNTRACK_DESTROY);
      if (!h) {
          LOG_E("nfct_open %s\n", strerror(errno));
          return -1;
      }
      enforce_tcp_loose_off();
+
+     /* Kernel-side socket filter: drop non-TCP events before they are queued
+      * to us. Events are one message per skb, so the filter (which inspects
+      * the first message) is exact for them. Dumps pack many entries per skb
+      * and would be filtered wrongly, so they use a separate unfiltered handle. */
+     {
+         struct nfct_filter *flt = nfct_filter_create();
+         if (flt) {
+             nfct_filter_add_attr_u32(flt, NFCT_FILTER_L4PROTO, IPPROTO_TCP);
+             if (nfct_filter_attach(nfct_fd(h), flt) < 0)
+                 LOG_W("nfct_filter_attach (TCP only) failed: %s\n", strerror(errno));
+             nfct_filter_destroy(flt);
+         }
+     }
+     dh = nfct_open(CONNTRACK, 0);
+     if (!dh)
+         LOG_W("nfct_open (dump handle) %s, dumping on the event socket\n", strerror(errno));
  
      set_socket_buffer_size(nfct_fd(h), current_buf_size);
+     if (dh)
+         set_socket_buffer_size(nfct_fd(dh), current_buf_size);
      established_map_fd = tcp_established_fd;
      connection_map_fd  = tcp_connection_fd;
      block_ips_map_fd   = block_ips_fd;
  
-     if (nfct_callback_register(h, NFCT_T_ALL, event_cb, NULL) < 0) {
+     if (nfct_callback_register(h, NFCT_T_ALL, event_cb, NULL) < 0 ||
+         (dh && nfct_callback_register(dh, NFCT_T_ALL, event_cb, NULL) < 0)) {
          LOG_E("nfct_callback_register %s\n", strerror(errno));
+         if (dh) { nfct_close(dh); dh = NULL; }
          nfct_close(h);
          return -1;
      }
+     struct nfct_handle *qh = dh ? dh : h;
  
      LOG_D("Loading existing connections...\n");
  
@@ -595,17 +742,18 @@ void conntrack_prepare_start(void)
  
      int retry = 0;
      while (retry < MAX_RETRIES) {
-         if (nfct_query(h, NFCT_Q_DUMP, &ct_family) < 0) {
+         if (nfct_query(qh, NFCT_Q_DUMP, &ct_family) < 0) {
              if (errno == ENOBUFS) {
                  LOG_W("WARNING: Initial dump buffer overflow (attempt %d/%d)\n",
                        retry + 1, MAX_RETRIES);
                  retry++;
                  usleep(RECOVERY_DELAY_US);
                  current_buf_size *= 2;
-                 set_socket_buffer_size(nfct_fd(h), current_buf_size);
+                 set_socket_buffer_size(nfct_fd(qh), current_buf_size);
                  continue;
              }
              LOG_E("nfct_query %s\n", strerror(errno));
+             if (dh) { nfct_close(dh); dh = NULL; }
              nfct_close(h);
              return -1;
          }
@@ -618,6 +766,7 @@ void conntrack_prepare_start(void)
  
      if (pthread_create(&ct_thread, NULL, conntrack_thread, h) != 0) {
          LOG_E("pthread_create %s\n", strerror(errno));
+         if (dh) { nfct_close(dh); dh = NULL; }
          nfct_close(h);
          return -1;
      }
@@ -626,5 +775,6 @@ void conntrack_prepare_start(void)
  }
  
  void close_conntrack() {
+     if (dh) { nfct_close(dh); dh = NULL; }
      if (h) nfct_close(h);
  }

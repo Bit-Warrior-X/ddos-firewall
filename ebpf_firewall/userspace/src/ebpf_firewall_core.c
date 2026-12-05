@@ -1110,99 +1110,119 @@ cleanup:
     return NULL;
 }
 
+/* Fallback walk when the kernel lacks batch ops for this map type. */
+static size_t blocked_ips_collect_expired_slow(int fd, __u64 t_now, __u32 *out, size_t cap)
+{
+    size_t n = 0;
+    __u32 key, next;
+    __u64 exp;
+    int has = bpf_map_get_next_key(fd, NULL, &next) == 0;
+    while (has && n < cap) {
+        if (bpf_map_lookup_elem(fd, &next, &exp) == 0 &&
+            exp != (__u64)-1 && exp <= t_now)
+            out[n++] = next;
+        key = next;
+        has = bpf_map_get_next_key(fd, &key, &next) == 0;
+    }
+    return n;
+}
+
+#define BLOCKED_SWEEP_BATCH 4096
+
+/*
+ * Once a second: remove expired (non-permanent) blocked_ips entries and report
+ * BLOCK_END. The map is read with bpf_map_lookup_batch (4096 entries per
+ * syscall instead of two syscalls per entry). Expired keys go into one flat
+ * array that lives for the thread's lifetime.
+ *
+ * XDP also expires entries lazily when a blocked source sends a packet. Both
+ * sides report BLOCK_END only when their own delete succeeds, so each expiry
+ * is reported exactly once. Deletes stay per key: bpf_map_delete_batch stops
+ * at the first missing key, which is exactly the race with XDP's lazy expiry.
+ */
 static void *blocked_ips_duration_check_worker(void *arg) {
     struct bpf_object *obj = (struct bpf_object*)arg;
-    if (!obj) goto cleanup;
+    if (!obj) return NULL;
 
     int blocked_ips_fd = bpf_object__find_map_fd_by_name(obj, "blocked_ips");
     if (blocked_ips_fd < 0) {
         LOG_E( "Failed to find blocked_ips\n");
-        goto cleanup;
+        return NULL;
     }
 
+    struct bpf_map_info info = {};
+    __u32 len = sizeof(info);
+    if (bpf_obj_get_info_by_fd(blocked_ips_fd, &info, &len)) {
+        LOG_E( "bpf_obj_get_info_by_fd failed\n");
+        return NULL;
+    }
+    if (info.key_size != sizeof(__u32) || info.value_size != sizeof(__u64)) {
+        LOG_E("blocked_ips: unexpected key/value size %u/%u\n", info.key_size, info.value_size);
+        return NULL;
+    }
+
+    size_t exp_cap = info.max_entries ? info.max_entries : 1;
+    __u32 *expired = malloc(exp_cap * sizeof(*expired));
+    __u32 *bkeys = malloc(BLOCKED_SWEEP_BATCH * sizeof(*bkeys));
+    __u64 *bvals = malloc(BLOCKED_SWEEP_BATCH * sizeof(*bvals));
+    if (!expired || !bkeys || !bvals) {
+        LOG_E( "Failed to allocate memory\n");
+        free(expired); free(bkeys); free(bvals);
+        return NULL;
+    }
+    int use_batch = 1;
+
     while (1) {
-        struct bpf_map_info info = {};
-        __u32 len = sizeof(info);
-        if (bpf_obj_get_info_by_fd(blocked_ips_fd, &info, &len)) {
-            LOG_E( "bpf_obj_get_info_by_fd failed\n");
-            goto cleanup;
-        }
-
-        void *key  = calloc(1, info.key_size);
-        void *next = calloc(1, info.key_size);
-        void *val  = malloc(info.value_size);
-        if (!key || !next || !val) {
-            LOG_E( "Failed to allocate memory\n");
-            free(key); free(next); free(val);
-            sleep(1);
-            continue;
-        }
-
         const __u64 t_now = now_ns();
-        __u64 budget = (__u64)info.max_entries * 2;
-        char ip_str[INET_ADDRSTRLEN];
+        size_t n_exp = 0;
 
-        // Dynamic array for expired keys
-        void **keys_to_delete = NULL;
-        size_t delete_capacity = 0;
-        size_t delete_count = 0;
-
-        // First pass: Identify expired keys
-        while (budget-- > 0 && !bpf_map_get_next_key(blocked_ips_fd, key, next)) {
-            if (bpf_map_lookup_elem(blocked_ips_fd, next, val)) {
-                memcpy(key, next, info.key_size);   /* deleted meanwhile */
-                continue;
-            }
-
-            __u64 exp_ns = *(__u64 *)val;
-            if (exp_ns != -1 && exp_ns <= t_now) {
-                // Resize array if full
-                if (delete_count >= delete_capacity) {
-                    delete_capacity = delete_capacity ? delete_capacity * 2 : 16; // Start with 16, double when needed
-                    void **new_array = realloc(keys_to_delete, delete_capacity * sizeof(void *));
-                    if (!new_array) {
-                        LOG_E( "Failed to realloc keys_to_delete\n");
-                        goto delete_cleanup;
-                    }
-                    keys_to_delete = new_array;
+        if (use_batch) {
+            __u32 tok = 0;
+            int has_tok = 0;
+            for (;;) {
+                __u32 cnt = BLOCKED_SWEEP_BATCH;
+                __u32 out_tok = 0;
+                DECLARE_LIBBPF_OPTS(bpf_map_batch_opts, bopts);
+                int err = bpf_map_lookup_batch(blocked_ips_fd, has_tok ? &tok : NULL,
+                                               &out_tok, bkeys, bvals, &cnt, &bopts);
+                int eno = err ? (err < 0 ? -err : errno) : 0;
+                if (err && eno != ENOENT) {
+                    LOG_W("blocked_ips batch lookup failed (%s), using per-key walk\n",
+                          strerror(eno));
+                    use_batch = 0;
+                    break;
                 }
-
-                // Store the key to delete
-                keys_to_delete[delete_count] = malloc(info.key_size);
-                if (!keys_to_delete[delete_count]) {
-                    LOG_E( "Failed to malloc key storage\n");
-                    goto delete_cleanup;
-                }
-                memcpy(keys_to_delete[delete_count], next, info.key_size);
-                delete_count++;
+                for (__u32 i = 0; i < cnt && n_exp < exp_cap; i++)
+                    if (bvals[i] != (__u64)-1 && bvals[i] <= t_now)
+                        expired[n_exp++] = bkeys[i];
+                if (eno == ENOENT || cnt == 0)
+                    break;
+                tok = out_tok;
+                has_tok = 1;
             }
-            memcpy(key, next, info.key_size);
         }
+        if (!use_batch)
+            n_exp = blocked_ips_collect_expired_slow(blocked_ips_fd, t_now, expired, exp_cap);
 
-        time_t rawtime;
-        struct tm tm_buf;
-        struct tm *tm_info;
-        time(&rawtime);
-        tm_info = localtime_r(&rawtime, &tm_buf);
-
-        // Second pass: Delete expired keys
-        for (size_t i = 0; i < delete_count; i++) {
-            __u32 ip = *(__u32 *)keys_to_delete[i];
-            print_firewall_status(tm_info, EVENT_IP_BLOCK_END, ip, 0);
-            bpf_map_delete_elem(blocked_ips_fd, keys_to_delete[i]);
-            free(keys_to_delete[i]);
+        if (n_exp) {
+            struct tm tm_buf;
+            time_t rawtime = time(NULL);
+            struct tm *tm_info = localtime_r(&rawtime, &tm_buf);
+            for (size_t i = 0; i < n_exp; i++) {
+                /* Re-check: the source may have been re-blocked since the walk. */
+                __u64 exp;
+                if (bpf_map_lookup_elem(blocked_ips_fd, &expired[i], &exp) != 0 ||
+                    exp == (__u64)-1 || exp > now_ns())
+                    continue;
+                if (bpf_map_delete_elem(blocked_ips_fd, &expired[i]) == 0)
+                    print_firewall_status(tm_info, EVENT_IP_BLOCK_END, expired[i], 0);
+            }
         }
-
-delete_cleanup:
-        if (keys_to_delete) free(keys_to_delete);
-        if (key) free(key); 
-        if (next) free(next); 
-        if (val) free(val);
 
         sleep(1);
     }
 
-cleanup:
+    free(expired); free(bkeys); free(bvals);
     return NULL;
 }
 
