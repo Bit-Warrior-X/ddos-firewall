@@ -206,6 +206,7 @@ class ComponentFileStatus:
     typ: str = ""
     kid: str = ""
     exp: int = 0
+    key_source: str = ""
 
 
 def component_path(name: str) -> Path:
@@ -414,8 +415,11 @@ def _evaluate_token_file(
         )
     st, _, overdue = timeline_state(tok.exp)
     detail = f"overdue={overdue}d" if overdue else ""
+    if tok.key_source == "prev":
+        detail = (detail + " " if detail else "") + "verified with previous server key"
     return ComponentFileStatus(
-        name, st, str(path), True, detail, typ=tok.typ, kid=tok.kid, exp=tok.exp
+        name, st, str(path), True, detail, typ=tok.typ, kid=tok.kid, exp=tok.exp,
+        key_source=tok.key_source,
     )
 
 
@@ -607,6 +611,23 @@ def reconcile_expired_sites(
     return removed
 
 
+def site_token_report(site_ids: List[int], machine_id: str = "") -> Tuple[List[int], List[int]]:
+    """(site ids whose token fails verification, site ids verified only by the previous PEM)."""
+    failures: List[int] = []
+    prev_key: List[int] = []
+    for site_id in site_ids:
+        try:
+            st = evaluate_site_license(site_id, machine_id=machine_id)
+        except Exception:
+            failures.append(site_id)
+            continue
+        if st.present and st.state == STATE_MANIPULATED:
+            failures.append(site_id)
+        elif st.key_source == "prev":
+            prev_key.append(site_id)
+    return failures, prev_key
+
+
 def read_edge_token(machine_id: str = "") -> Optional[VerifiedToken]:
     path = edge_dlic_path()
     if not path.is_file():
@@ -664,10 +685,15 @@ def component_status_snapshot(
             "path": st.path,
         }
     site_ids = list_site_license_ids()
+    failures, prev_key = site_token_report(site_ids, machine_id=mid)
     out["sites"] = {
         "count": len(site_ids),
         "ids": site_ids,
         "enforcement": site_license_enforcement_active(),
+        # Present tokens that no verify key (current or previous PEM) accepts.
+        "token_failures": failures,
+        # Tokens only the previous PEM still accepts (panel should resend).
+        "prev_key": prev_key,
     }
     out["bridge"] = {
         "path": str(bridge_lic_path()),

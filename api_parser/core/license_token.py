@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -62,16 +65,159 @@ def _public_key_paths() -> List[Path]:
     return paths
 
 
+def _stat_sig(path: Path) -> Tuple:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return (str(path), None)
+    return (str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+
+
+# --- Previous per-machine PEM (spec 3.2) ----------------------------------
+#
+# Every edge license renewal ships a new server_public_key.pem, while the
+# sites/*.dlic already on the edge were signed with the old key. Angelos keeps
+# a copy of the PEM it last saw (<stem>.seen.pem); when the live PEM differs,
+# that copy becomes <stem>.prev.pem with its replaced-at time in
+# <stem>.prev.json, and the previous key verifies *site* tokens only for
+# PREV_PUBKEY_GRACE_DAYS (default 30) after the replacement.
+
+_rotation_lock = threading.Lock()
+_prev_meta_cache: Dict[str, Any] = {"sig": None, "replaced_at": 0}
+_PREV_KEYS_CACHE: Optional[Tuple[Tuple, List[Any]]] = None
+
+
+def _rotation_paths() -> Optional[Tuple[Path, Path, Path, Path]]:
+    """(live PEM, seen copy, previous PEM, previous meta) or None without PUBKEY_FILE."""
+    primary = getattr(config, "PUBKEY_FILE", None)
+    if not primary:
+        return None
+    live = Path(primary)
+    stem = live.name[:-4] if live.name.endswith(".pem") else live.name
+    return (
+        live,
+        live.with_name(stem + ".seen.pem"),
+        live.with_name(stem + ".prev.pem"),
+        live.with_name(stem + ".prev.json"),
+    )
+
+
+def prev_pubkey_grace_sec() -> int:
+    return int(float(getattr(config, "PREV_PUBKEY_GRACE_DAYS", 30)) * 86400)
+
+
+def _atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def track_pubkey_rotation(now: Optional[float] = None) -> bool:
+    """Notice a replaced server_public_key.pem and keep the previous one.
+
+    Returns True when a rotation was recorded. Never raises.
+    """
+    paths = _rotation_paths()
+    if paths is None:
+        return False
+    live, seen, prev, meta = paths
+    with _rotation_lock:
+        try:
+            current = live.read_bytes()
+        except OSError:
+            return False
+        try:
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+            load_pem_public_key(current)
+        except Exception:
+            return False  # missing / half-written PEM: look again later
+        try:
+            try:
+                before = seen.read_bytes()
+            except OSError:
+                _atomic_write(seen, current)
+                return False
+            if before.strip() == current.strip():
+                return False
+            ts = int(now if now is not None else time.time())
+            _atomic_write(prev, before)
+            _atomic_write(meta, json.dumps({
+                "replaced_at": ts,
+                "prev_sha256": hashlib.sha256(before).hexdigest(),
+                "new_sha256": hashlib.sha256(current).hexdigest(),
+            }).encode("utf-8"))
+            _atomic_write(seen, current)
+        except OSError as exc:
+            print(f"[LICENSE] public key rotation bookkeeping failed: {exc}", flush=True)
+            return False
+    print(
+        f"[LICENSE] {live.name} replaced; previous key kept as {prev.name} for "
+        f"site tokens ({prev_pubkey_grace_sec() // 86400}d)",
+        flush=True,
+    )
+    return True
+
+
+def _prev_key_state(now: Optional[float] = None) -> Tuple:
+    """(stat sig of prev PEM, stat sig of meta, active?) -- cheap, cached meta read."""
+    paths = _rotation_paths()
+    if paths is None:
+        return (None, None, False)
+    _live, _seen, prev, meta = paths
+    prev_sig = _stat_sig(prev)
+    meta_sig = _stat_sig(meta)
+    if prev_sig[1] is None or meta_sig[1] is None:
+        return (prev_sig, meta_sig, False)
+    if _prev_meta_cache["sig"] != meta_sig:
+        replaced_at = 0
+        try:
+            replaced_at = int(json.loads(meta.read_text()).get("replaced_at") or 0)
+        except Exception:
+            replaced_at = 0
+        _prev_meta_cache["sig"], _prev_meta_cache["replaced_at"] = meta_sig, replaced_at
+    replaced_at = _prev_meta_cache["replaced_at"]
+    ts = now if now is not None else time.time()
+    active = bool(replaced_at) and ts < replaced_at + prev_pubkey_grace_sec()
+    return (prev_sig, meta_sig, active)
+
+
+def _load_prev_keys() -> List[Any]:
+    """Previous PEM key(s) while inside the grace window, else []."""
+    global _PREV_KEYS_CACHE
+
+    state = _prev_key_state()
+    cached = _PREV_KEYS_CACHE
+    if cached is not None and cached[0] == state:
+        return cached[1]
+    keys: List[Any] = []
+    paths = _rotation_paths()
+    if state[2] and paths is not None:
+        try:
+            from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+            keys = [load_pem_public_key(paths[2].read_bytes())]
+        except Exception:
+            keys = []
+    _PREV_KEYS_CACHE = (state, keys)
+    return keys
+
+
 def public_keys_signature() -> Tuple:
     """Cheap stat-based fingerprint of the verify-key set (changes on rotate)."""
-    sig = []
-    for path in _public_key_paths():
-        try:
-            st = os.stat(path)
-        except OSError:
-            sig.append((str(path), None))
-            continue
-        sig.append((str(path), st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns))
+    sig = [_stat_sig(path) for path in _public_key_paths()]
+    sig.append(("prev",) + _prev_key_state())
     return tuple(sig)
 
 
@@ -86,6 +232,9 @@ def _load_public_keys() -> List[Any]:
     cached = _KEYS_CACHE
     if cached is not None and cached[0] == sig:
         return cached[1]
+    # Key files changed (or first load): record a PEM replacement first.
+    if track_pubkey_rotation():
+        sig = public_keys_signature()
     keys = _load_public_keys_uncached(_public_key_paths())
     _KEYS_CACHE = (sig, keys)
     return keys
@@ -158,6 +307,8 @@ class VerifiedToken:
     header: Dict[str, Any]
     payload: Dict[str, Any]
     raw: str
+    # "current", or "prev" when only the previous server PEM verified it.
+    key_source: str = "current"
 
     @property
     def exp(self) -> int:
@@ -256,6 +407,17 @@ def parse_and_verify(
         except Exception as exc:
             last_err = exc
             continue
+    key_source = "current"
+    if not verified and typ == "site":
+        # Site tokens signed before the last edge-license renewal.
+        for key in _load_prev_keys():
+            try:
+                key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+                verified = True
+                key_source = "prev"
+                break
+            except Exception as exc:
+                last_err = exc
     if not verified:
         raise TokenError(f"signature verify failed: {last_err}")
 
@@ -297,6 +459,7 @@ def parse_and_verify(
         header=header,
         payload=payload,
         raw=text,
+        key_source=key_source,
     )
 
 

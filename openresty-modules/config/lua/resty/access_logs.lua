@@ -323,6 +323,10 @@ local function scan(hours, cursor_hour, cursor_offset, fn)
 end
 
 function _M.handle()
+    -- v1 request signature (or legacy agent token); see resty.edge_auth.
+    if not require("resty.edge_auth").check() then
+        return
+    end
     local args = ngx.req.get_uri_args()
     local start_ts = int_arg(args.start)
     local end_ts = int_arg(args["end"])

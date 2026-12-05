@@ -10,6 +10,7 @@ panel gets ~1 L4 point/minute and the feed can keep up with realtime.
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -27,6 +28,14 @@ SYNC_INTERVAL_SEC = int(getattr(config, "METRICS_SYNC_INTERVAL", 60))
 BUCKET_SECONDS = int(getattr(config, "METRICS_BUCKET_SECONDS", 60))
 MAX_BUCKETS_PER_TICK = int(getattr(config, "METRICS_SYNC_MAX_BUCKETS", 5))
 MAX_ITEMS_PER_POST = int(getattr(config, "METRICS_SYNC_MAX_ITEMS_PER_POST", 40))
+# The panel rejects report bodies over 8 MiB: keep each POST near this many
+# bytes of JSON (catch-up after an outage can carry big Athens buckets).
+MAX_POST_BYTES = int(getattr(config, "METRICS_SYNC_MAX_POST_BYTES", 1024 * 1024))
+# Envelope allowance (license fields, components) added to the item bytes.
+_POST_OVERHEAD_BYTES = 64 * 1024
+# A single item this large could never be accepted; skip it instead of
+# retrying it forever.
+_ITEM_HARD_MAX_BYTES = 7 * 1024 * 1024
 BACKFILL_SEC = int(getattr(config, "METRICS_SYNC_BACKFILL_SEC", 6 * 3600))
 CATCHUP_BUCKETS_PER_TICK = int(
     getattr(config, "METRICS_SYNC_CATCHUP_BUCKETS", max(MAX_BUCKETS_PER_TICK, 30))
@@ -302,7 +311,44 @@ def _push_batch(token: str, info, items: List[Dict[str, Any]]) -> bool:
         "timestamp": items[0]["timestamp"],
         "payload": items[0]["payload"],
     }
+    # Only once Phase 1 signing is live on this edge: the panel stops sending
+    # the token to an edge that advertises hmac-v1.
+    if getattr(config, "ADVERTISE_HMAC_V1", False):
+        body["auth_caps"] = ["hmac-v1"]
     return APIClient.report_edge_metrics(body)
+
+
+def _json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, default=str))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _plan_chunks(items: List[Dict[str, Any]]) -> List[Tuple[int, int, bool]]:
+    """Split items into [start, end) POST ranges of <= MAX_ITEMS_PER_POST items
+    and about MAX_POST_BYTES of JSON. The first item of a POST counts twice
+    (it is repeated as the legacy top-level `payload`). Returns
+    (start, end, oversized); an oversized range is one item that can never fit.
+    """
+    ranges: List[Tuple[int, int, bool]] = []
+    start = 0
+    size = _POST_OVERHEAD_BYTES
+    for i, item in enumerate(items):
+        n = _json_size(item)
+        cost = n + _json_size(item.get("payload")) if i == start else n
+        if i > start and (i - start >= MAX_ITEMS_PER_POST or size + cost > MAX_POST_BYTES):
+            ranges.append((start, i, False))
+            start, size = i, _POST_OVERHEAD_BYTES
+            cost = n + _json_size(item.get("payload"))
+        if i == start and cost > _ITEM_HARD_MAX_BYTES:
+            ranges.append((i, i + 1, True))
+            start, size = i + 1, _POST_OVERHEAD_BYTES
+            continue
+        size += cost
+    if start < len(items):
+        ranges.append((start, len(items), False))
+    return ranges
 
 
 def _bucket_limit(last: int) -> int:
@@ -320,10 +366,6 @@ def _collect_l4(items: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
     if not stamps:
         return pending
 
-    last = max(
-        _last_ts("sparta", L4_ENDPOINT),
-        _last_ts("sparta", "l4_traffic_stats"),
-    )
     now = int(time.time())
     current_minute = now - (now % 60)
 
@@ -395,12 +437,22 @@ def _push_chunks(
     counts: Dict[str, int],
 ) -> int:
     """POST items in chunks; advance cursors only for successfully sent chunks."""
-    offset = 0
     committed = 0
     nonempty_note: Dict[str, int] = {}
-    while offset < len(items):
-        chunk = items[offset : offset + MAX_ITEMS_PER_POST]
-        chunk_pending = pending[offset : offset + MAX_ITEMS_PER_POST]
+    for offset, end, oversized in _plan_chunks(items):
+        chunk = items[offset:end]
+        chunk_pending = pending[offset:end]
+        if oversized:
+            # Cannot ever be accepted (> 8 MiB limit); move past it.
+            it = chunk[0]
+            print(
+                f"[METRICS_SYNC] skipping oversized item source={it.get('source')} "
+                f"endpoint={it.get('endpoint')} ts={it.get('timestamp')}",
+                flush=True,
+            )
+            for source, endpoint, ts in chunk_pending:
+                _set_ts(source, endpoint, ts)
+            continue
         if not _push_batch(token, info, chunk):
             print(
                 f"[METRICS_SYNC] batch push failed "
@@ -420,7 +472,6 @@ def _push_chunks(
                 nonempty_note[ep] = nonempty_note.get(ep, 0) + 1
         committed += len(chunk)
         counts["posts"] += 1
-        offset += MAX_ITEMS_PER_POST
 
     if committed and nonempty_note:
         print(

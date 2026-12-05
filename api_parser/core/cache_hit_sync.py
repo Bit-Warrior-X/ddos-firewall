@@ -10,6 +10,7 @@ POST command: report_cache_hit
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -23,6 +24,32 @@ from utils.auth import get_token
 SYNC_INTERVAL_SEC = int(getattr(config, "CACHE_HIT_SYNC_INTERVAL", 60))
 _last_reported_ts: Optional[int] = None
 _lock = threading.Lock()
+# The panel rejects report bodies over 8 MiB; keep each report_cache_hit near
+# this size by trimming the miss-URL lists (long URLs) from the tail.
+MAX_POST_BYTES = int(getattr(config, "CACHE_HIT_MAX_POST_BYTES", 1024 * 1024))
+
+
+def _json_size(value) -> int:
+    try:
+        return len(json.dumps(value, default=str))
+    except (TypeError, ValueError):
+        return 0
+
+
+def fit_payload_size(payload: dict, max_bytes: int = MAX_POST_BYTES) -> dict:
+    """Trim the URL / content-type lists until the JSON body fits max_bytes."""
+    list_keys = ("top_miss_urls", "cache_miss_url_stats",
+                 "content_types", "content_type_request_stats")
+    while _json_size(payload) > max_bytes:
+        longest = max(list_keys, key=lambda k: len(payload.get(k) or []))
+        items = payload.get(longest) or []
+        if not items:
+            break
+        payload[longest] = items[: len(items) // 2]
+        payload["truncated"] = True
+    payload["content_types_count"] = len(payload.get("content_types") or [])
+    payload["top_miss_urls_count"] = len(payload.get("top_miss_urls") or [])
+    return payload
 
 
 def build_cache_hit_payload(token: str, bucket: dict) -> dict:
@@ -70,7 +97,7 @@ def report_cache_hit_once(force: bool = False) -> bool:
         print(f"[CACHE_HIT_SYNC] Failed to fetch Athens stats: {bucket_or_err}", flush=True)
         return False
 
-    payload = build_cache_hit_payload(token, bucket_or_err)
+    payload = fit_payload_size(build_cache_hit_payload(token, bucket_or_err))
     ok = APIClient.report_cache_hit(payload)
     if ok:
         with _lock:

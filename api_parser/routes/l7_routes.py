@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import requests
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, g, request, jsonify
 
 import config
 from core import license_check as license_check_mod
@@ -1817,6 +1817,9 @@ def l7guard_get():
 
 
 def _request_token_ok() -> bool:
+    # Already authenticated by the /API/* hook (v1 signature or token).
+    if g.get("dorian_auth"):
+        return True
     token = extract_token(request)
     return token_matches(token)
 

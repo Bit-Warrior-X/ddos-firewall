@@ -185,3 +185,27 @@ GEODB_DOWNLOAD_HOSTS = (
 )
 L4_INFRA_WHITELIST_IPS = ()
 
+
+# --- Panel request signing, Phase 1 (utils/auth.py) -----------------------
+# Every /API/* route accepts X-Dorian-Timestamp + X-Dorian-Signature (v1) or,
+# until the panel stops sending it, the legacy agent token.
+API_SIGNATURE_MAX_SKEW = 300          # seconds either side of the edge clock
+API_SIGNATURE_REPLAY_WINDOW = 600     # a signature seen this recently -> 401 replayed
+API_SIGNATURE_REPLAY_MAX = 100000     # in-memory replay cache bound
+# False = log auth failures but let routes fall back to their own legacy checks
+# (escape hatch only; routes without a token decorator are then unauthenticated).
+API_AUTH_ENFORCE = True
+# Advertise "auth_caps": ["hmac-v1"] in report_edge_metrics. The panel then
+# stops sending the token to this edge: set ONLY after Phase 1 is deployed.
+ADVERTISE_HMAC_V1 = False
+
+# Previous server_public_key.pem keeps verifying sites/*.dlic this long after
+# an edge license renewal replaced it (core/license_token.py).
+PREV_PUBKEY_GRACE_DAYS = 30
+
+# Report bodies stay far below the panel's 8 MiB limit.
+METRICS_SYNC_MAX_POST_BYTES = 1024 * 1024
+CACHE_HIT_MAX_POST_BYTES = 1024 * 1024
+
+# GET /API/access_logs -> Athens :9000/access_logs (signed) read timeout.
+ACCESS_LOGS_PROXY_TIMEOUT = 120

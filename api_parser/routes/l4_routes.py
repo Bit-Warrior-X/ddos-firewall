@@ -11,7 +11,7 @@ from core.api_client import APIClient
 from core.backend_whitelist import ensure_backend_ips_whitelisted
 from core.initializer import panel_list
 from core.license_check import license_gate_response
-from utils.auth import token_required
+from utils.auth import get_token, token_required
 import config
 
 l4_bp = Blueprint('l4', __name__, url_prefix='/API/L4')
@@ -309,7 +309,8 @@ def firewall_main():
     # panel timeout no longer leaves the firewall with empty lists.
     if action in ['start', 'restart']:
         DatabaseManager.init_database()
-        token = data['token']
+        # Signed requests carry no token; the list fetch uses the edge's own.
+        token = get_token()
         lists = {}
         for name, fetch in (("blocklist", APIClient.fetch_blocklist),
                             ("whitelist", APIClient.fetch_whitelist)):

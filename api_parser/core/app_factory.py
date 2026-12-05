@@ -24,6 +24,7 @@ from core.feed_sync import start_feed_sync
 from core.l7_escalate import sync_escalate_backend
 from core import license_check as license_check_mod
 from core.license_check import get_license_info
+from utils.auth import api_auth_before_request
 import config
 
 def _allowed_peers() -> frozenset:
@@ -45,6 +46,12 @@ def create_app() -> Flask:
         if request.remote_addr not in allowed:
             return jsonify({"status": "error", "message": "Forbidden"}), 403
         return None
+
+    # Every /API/* route: v1 request signature, or the legacy agent token
+    # (401 missing_signature / stale_timestamp / bad_signature / replayed).
+    # Runs before blueprint hooks, so 403/402/423 license answers only go
+    # to authenticated callers.
+    app.before_request(api_auth_before_request)
 
     app.register_blueprint(l4_bp)
     app.register_blueprint(l7_bp)

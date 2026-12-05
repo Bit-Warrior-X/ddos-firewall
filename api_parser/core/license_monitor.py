@@ -33,7 +33,7 @@ CHECK_INTERVAL_SEC = config.LICENSE_CHECK_INTERVAL
 TRANSIENT_RETRY_SEC = 5
 
 _lock = threading.Lock()
-_last_reported_state: Optional[str] = None
+_last_reported_state: Optional[tuple] = None
 _last_status: Optional[int] = None
 _last_l4_allowed: Optional[bool] = None
 _last_l7_allowed: Optional[bool] = None
@@ -42,16 +42,25 @@ _last_l7_allowed: Optional[bool] = None
 def _report_license_state(state: str, extra: Optional[dict] = None) -> None:
     global _last_reported_state
 
+    sites = (extra or {}).get("sites") or {}
+    failures = sorted(int(x) for x in (sites.get("token_failures") or []))
+    prev_key = sorted(int(x) for x in (sites.get("prev_key") or []))
+    # Re-report when the failing / previous-key site sets change, not only the state.
+    report_key = (state, tuple(failures), tuple(prev_key))
     with _lock:
-        if _last_reported_state == state:
+        if _last_reported_state == report_key:
             return
-        _last_reported_state = state
+        _last_reported_state = report_key
 
     payload = {
         "command": "report_license",
         "data": state,
         "time": str(int(time.time())),
+        # Site tokens no verify key accepts (spec 3.2): panel should resend.
+        "site_token_failures": failures,
     }
+    if prev_key:
+        payload["site_token_prev_key"] = prev_key
     if extra:
         payload["components"] = extra
     if report_spool.enqueue(report_spool.ENDPOINT_XDP, payload):
