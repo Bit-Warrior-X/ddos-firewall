@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
 import subprocess
+import threading
 import time
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
 from core import license_check as license_check_mod
@@ -102,89 +104,191 @@ def _nft(*args: str) -> Tuple[bool, str]:
     return True, (proc.stdout or "").strip()
 
 
-def ensure_nft_table() -> Tuple[bool, str]:
-    """Create inet table/set/input drop rule for L7-only escalate (idempotent)."""
-    global _nft_ready_at
-    ok, err = _nft("list", "table", NFT_FAMILY, NFT_TABLE)
-    if not ok:
-        ok, err = _nft("add", "table", NFT_FAMILY, NFT_TABLE)
-        if not ok:
-            return False, f"add table: {err}"
+# Layout of `inet dorian` (one base chain per feature so neither flushes the
+# other's rule; every chain is policy accept with drop-only rules, so the split
+# keeps the old single-chain verdicts whatever the priorities):
+#   chain l7_escalate  hook input prio -100: ip saddr @l7_block drop    (here)
+#   chain feeds        hook input prio 0:    iif != lo ip saddr @shield_feeds drop
+#                                                                (feed_sync.py)
+# Older builds put both rules in one chain `input`; each feature migrates its
+# own rule out of it in one nft transaction (new rule added and legacy rule
+# deleted atomically) and the last one out deletes the empty legacy chain.
+NFT_CHAIN = "l7_escalate"
+NFT_LEGACY_CHAIN = "input"
 
-    ok, _ = _nft("list", "set", NFT_FAMILY, NFT_TABLE, NFT_SET)
+_HANDLE_RE = re.compile(r"\s#\s*handle\s+(\d+)\s*$")
+# Serializes list+transaction pairs of feed sync and escalate in this process
+# so a migration never acts on handles the other thread just removed.
+NFT_LOCK = threading.Lock()
+
+
+def nft_list_table(family: str = NFT_FAMILY, table: str = NFT_TABLE) -> Optional[Dict[str, Any]]:
+    """Parse `nft -a -t list table` (terse: no set elements) into
+    {"chains": {name: [(rule_text, handle), ...]}, "objects": {name, ...}}.
+    None when the table does not exist (or nft fails)."""
+    ok, out = _nft("-a", "-t", "list", "table", family, table)
     if not ok:
-        ok, err = _nft(
-            "add",
-            "set",
-            NFT_FAMILY,
-            NFT_TABLE,
-            NFT_SET,
-            "{",
-            "type",
-            "ipv4_addr",
-            ";",
-            "flags",
-            "timeout",
-            ";",
-            "}",
+        return None
+    chains: Dict[str, List[Tuple[str, int]]] = {}
+    objects = set()
+    depth = 0
+    chain = None
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.endswith("{") or "{ #" in line:
+            depth += 1
+            if depth == 2:
+                parts = line.split()
+                kind = parts[0]
+                name = parts[1] if len(parts) > 1 else ""
+                if kind == "chain":
+                    chain = name
+                    chains[name] = []
+                else:
+                    chain = None
+                    objects.add(name)
+            continue
+        if line.startswith("}"):
+            depth -= 1
+            if depth < 2:
+                chain = None
+            continue
+        if chain is not None and depth == 2:
+            m = _HANDLE_RE.search(line)
+            if m:
+                chains[chain].append((line[: m.start()].strip(), int(m.group(1))))
+    return {"chains": chains, "objects": objects}
+
+
+def nft_run_script(lines: Sequence[str], timeout: int = 30) -> Tuple[bool, str]:
+    """Apply nft commands as one atomic transaction (`nft -f -`)."""
+    try:
+        proc = subprocess.run(
+            ["nft", "-f", "-"],
+            input="\n".join(lines) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
         )
-        if not ok:
-            return False, f"add set: {err}"
+    except FileNotFoundError:
+        return False, "nft not found"
+    except subprocess.TimeoutExpired:
+        return False, "nft timed out"
+    except Exception as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        return False, err or f"nft exit {proc.returncode}"
+    return True, ""
 
-    ok, out = _nft("list", "chain", NFT_FAMILY, NFT_TABLE, "input")
-    if not ok:
-        ok, err = _nft(
-            "add",
-            "chain",
-            NFT_FAMILY,
-            NFT_TABLE,
-            "input",
-            "{",
-            "type",
-            "filter",
-            "hook",
-            "input",
-            "priority",
-            "-100",
-            ";",
-            "policy",
-            "accept",
-            ";",
-            "}",
-        )
-        if not ok:
-            return False, f"add chain: {err}"
-        ok, out = _nft("list", "chain", NFT_FAMILY, NFT_TABLE, "input")
 
+def legacy_rule_cleanup(layout: Optional[Dict[str, Any]], set_name: str,
+                        family: str = NFT_FAMILY, table: str = NFT_TABLE) -> List[str]:
+    """nft commands that remove rules referencing @set_name from the legacy
+    `input` chain, plus the chain itself once nothing else is left in it."""
+    if not layout:
+        return []
+    rules = layout["chains"].get(NFT_LEGACY_CHAIN)
+    if rules is None:
+        return []
+    needle = "@" + set_name
+    cmds = [
+        f"delete rule {family} {table} {NFT_LEGACY_CHAIN} handle {h}"
+        for text, h in rules
+        if needle in text
+    ]
+    if all(needle in text for text, _ in rules):
+        cmds.append(f"delete chain {family} {table} {NFT_LEGACY_CHAIN}")
+    return cmds
+
+
+def _escalate_ready(layout: Optional[Dict[str, Any]]) -> bool:
+    if not layout or NFT_SET not in layout["objects"]:
+        return False
     needle = f"ip saddr @{NFT_SET} drop"
-    if needle not in (out or ""):
-        ok, err = _nft(
-            "add",
-            "rule",
-            NFT_FAMILY,
-            NFT_TABLE,
-            "input",
-            "ip",
-            "saddr",
-            f"@{NFT_SET}",
-            "drop",
+    if not any(needle in t for t, _ in layout["chains"].get(NFT_CHAIN, ())):
+        return False
+    legacy = layout["chains"].get(NFT_LEGACY_CHAIN)
+    # Not ready while our rule is still in the legacy chain, or the legacy
+    # chain is left empty (concurrent migration from another process).
+    return legacy is None or not all("@" + NFT_SET in t for t, _ in legacy)
+
+
+def ensure_nft_table() -> Tuple[bool, str]:
+    """Create table/set/l7_escalate chain+drop rule for L7-only escalate and
+    migrate the rule out of the legacy shared `input` chain (idempotent).
+    Steady state: one `nft list`; changes go in one atomic transaction."""
+    with NFT_LOCK:
+        return _ensure_locked()
+
+
+def _ensure_locked() -> Tuple[bool, str]:
+    global _nft_ready_at
+    err = ""
+    for _attempt in range(2):
+        layout = nft_list_table()
+        if _escalate_ready(layout):
+            _nft_ready_at = time.monotonic()
+            return True, "ok"
+        t = f"{NFT_FAMILY} {NFT_TABLE}"
+        script = [
+            f"add table {t}",
+            f"add set {t} {NFT_SET} {{ type ipv4_addr; flags timeout; }}",
+            f"add chain {t} {NFT_CHAIN} {{ type filter hook input priority -100; policy accept; }}",
+        ]
+        needle = f"ip saddr @{NFT_SET} drop"
+        have_rule = bool(layout) and any(
+            needle in x for x, _ in layout["chains"].get(NFT_CHAIN, ())
         )
-        if not ok:
-            return False, f"add rule: {err}"
-    _nft_ready_at = time.monotonic()
-    return True, "ok"
+        if not have_rule:
+            script.append(f"add rule {t} {NFT_CHAIN} ip saddr @{NFT_SET} drop")
+        script += legacy_rule_cleanup(layout, NFT_SET)
+        ok, err = nft_run_script(script)
+        if ok:
+            _nft_ready_at = time.monotonic()
+            return True, "ok"
+        # A concurrent feed sync may have changed legacy handles: re-list once.
+    return False, f"ensure: {err}"
 
 
 def teardown_nft_table() -> Tuple[bool, str]:
-    """Remove the L7 nft table when L7 is not licensed or unified uses Sparta."""
+    """Remove only the L7 escalate objects (chain, set, legacy rule) when L7 is
+    not licensed or unified uses Sparta. Feed objects (shield_feeds/feeds)
+    stay; the table is deleted only once it is empty."""
     invalidate_nft_ready()
-    ok, err = _nft("list", "table", NFT_FAMILY, NFT_TABLE)
-    if not ok:
-        return True, "absent"
-    ok, err = _nft("delete", "table", NFT_FAMILY, NFT_TABLE)
-    if not ok:
-        return False, err
-    return True, "deleted"
+    with NFT_LOCK:
+        return _teardown_locked()
+
+
+def _teardown_locked() -> Tuple[bool, str]:
+    err = ""
+    for _attempt in range(2):
+        layout = nft_list_table()
+        if layout is None:
+            return True, "absent"
+        t = f"{NFT_FAMILY} {NFT_TABLE}"
+        script = legacy_rule_cleanup(layout, NFT_SET)
+        chains = dict(layout["chains"])
+        objects = set(layout["objects"])
+        if NFT_CHAIN in chains:
+            script.insert(0, f"delete chain {t} {NFT_CHAIN}")
+            chains.pop(NFT_CHAIN)
+        if f"delete chain {t} {NFT_LEGACY_CHAIN}" in script:
+            chains.pop(NFT_LEGACY_CHAIN, None)
+        if NFT_SET in objects:
+            script.append(f"delete set {t} {NFT_SET}")
+            objects.discard(NFT_SET)
+        if not chains and not objects:
+            script = [f"delete table {t}"]
+        if not script:
+            return True, "absent"
+        ok, err = nft_run_script(script)
+        if ok:
+            return True, "deleted"
+    return False, err
 
 
 def _sparta_add_block_ips(ips: Sequence[str], ttl: int, reason: str) -> Tuple[bool, str]:

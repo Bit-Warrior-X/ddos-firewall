@@ -89,11 +89,48 @@ _MIGRATIONS = (
 )
 
 
-def _connect() -> sqlite3.Connection:
+def _connect(shared: bool = False) -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn = sqlite3.connect(DB_PATH, timeout=5, check_same_thread=not shared)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# Writer connection of the sync thread, kept open (used only under _db_lock).
+# Reopening it every poll made each close the last WAL connection, i.e. a full
+# checkpoint + WAL delete: ~5 fdatasyncs per 5 s poll during an attack.
+# synchronous=NORMAL: commits skip the fsync (WAL stays consistent; a power
+# loss can only roll back the last commits). Nothing here needs more: reports
+# are persisted by the durable spool (synchronous=FULL) before the
+# *_reported flags are set, and a rolled-back flag only re-enqueues the same
+# event_id, which the spool and panel deduplicate.
+_wconn = None  # Optional[sqlite3.Connection]
+_wconn_pid = 0
+
+
+def _writer() -> sqlite3.Connection:
+    global _wconn, _wconn_pid
+    pid = os.getpid()
+    if _wconn is None or _wconn_pid != pid:  # never reuse across fork
+        conn = _connect(shared=True)
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _wconn, _wconn_pid = conn, pid
+    return _wconn
+
+
+def _writer_failed(conn: sqlite3.Connection) -> None:
+    """Discard uncommitted work after an error (what close() used to do);
+    reopen next time if the connection itself is broken."""
+    global _wconn
+    try:
+        conn.rollback()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if _wconn is conn:
+            _wconn = None
 
 
 def init_db() -> None:
@@ -507,7 +544,7 @@ def sync_once() -> bool:
     if not ok or not isinstance(summary, dict):
         return False
     with _db_lock:
-        conn = _connect()
+        conn = _writer()
         try:
             current = summary.get("current")
             current_id = summary.get("current_id")
@@ -529,8 +566,9 @@ def sync_once() -> bool:
 
             _reconcile_local(conn, known)
             conn.commit()
-        finally:
-            conn.close()
+        except BaseException:
+            _writer_failed(conn)
+            raise
     return True
 
 
@@ -567,7 +605,7 @@ def _reconcile_local(conn: sqlite3.Connection, known: set) -> None:
 def _cleanup_old() -> None:
     cutoff = int(time.time()) - RETENTION_DAYS * 86400
     with _db_lock:
-        conn = _connect()
+        conn = _writer()
         try:
             rows = conn.execute(
                 "SELECT id, archive_path FROM l7_attacks WHERE started_at < ? AND status = 'ended'",
@@ -581,8 +619,9 @@ def _cleanup_old() -> None:
                         pass
             conn.execute("DELETE FROM l7_attacks WHERE started_at < ? AND status = 'ended'", (cutoff,))
             conn.commit()
-        finally:
-            conn.close()
+        except BaseException:
+            _writer_failed(conn)
+            raise
 
 
 def list_attacks(since: Optional[int] = None, until: Optional[int] = None,

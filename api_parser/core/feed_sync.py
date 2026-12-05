@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import subprocess
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -21,6 +20,7 @@ _CIDR_RE = re.compile(
 NFT_FAMILY = "inet"
 NFT_TABLE = getattr(config, "L7_NFT_TABLE", "dorian")
 NFT_FEED_SET = "shield_feeds"
+NFT_FEED_CHAIN = "feeds"
 
 
 def _parse_feed_text(text: str) -> List[str]:
@@ -55,24 +55,6 @@ def _fetch(url: str, timeout: int = 60) -> Tuple[bool, str]:
         return True, resp.text
     except Exception as exc:
         return False, str(exc)
-
-
-def _nft(*args: str) -> Tuple[bool, str]:
-    try:
-        proc = subprocess.run(
-            ["nft", *args],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except FileNotFoundError:
-        return False, "nft not found"
-    except Exception as exc:
-        return False, str(exc)
-    if proc.returncode != 0:
-        return False, (proc.stderr or proc.stdout or "").strip()
-    return True, (proc.stdout or "").strip()
 
 
 # FireHOL level1 includes bogons (0/8, 127/8, RFC1918, …). Dropping those on
@@ -121,94 +103,44 @@ def _nft_safe_cidrs(cidrs: List[str]) -> List[str]:
 
 
 def _apply_nft_cidrs(cidrs: List[str]) -> Tuple[bool, str]:
-    """Replace inet dorian shield_feeds interval set (best-effort)."""
-    ok, err = _nft("list", "table", NFT_FAMILY, NFT_TABLE)
-    if not ok:
-        ok, err = _nft("add", "table", NFT_FAMILY, NFT_TABLE)
-        if not ok:
-            return False, f"add table: {err}"
+    """Replace inet dorian shield_feeds and its drop rule in one atomic nft
+    transaction (one process; no window without the feed drop, no stale
+    elements). The rule lives in its own base chain `feeds` so this never
+    touches the L7 escalate rule (chain l7_escalate); a feed rule left in
+    the legacy shared `input` chain is migrated in the same transaction."""
+    from core import l7_escalate as esc
 
-    # Recreate set with interval flag for CIDRs.
-    _nft("delete", "set", NFT_FAMILY, NFT_TABLE, NFT_FEED_SET)
-    ok, err = _nft(
-        "add",
-        "set",
-        NFT_FAMILY,
-        NFT_TABLE,
-        NFT_FEED_SET,
-        "{",
-        "type",
-        "ipv4_addr;",
-        "flags",
-        "interval;",
-        "}",
-    )
-    if not ok:
-        return False, f"add set: {err}"
+    with esc.NFT_LOCK:
+        return _apply_nft_locked(esc, cidrs)
 
-    # Ensure input drop rule exists (idempotent — ignore failures).
-    _nft(
-        "add",
-        "chain",
-        NFT_FAMILY,
-        NFT_TABLE,
-        "input",
-        "{",
-        "type",
-        "filter",
-        "hook",
-        "input",
-        "priority",
-        "0;",
-        "policy",
-        "accept;",
-        "}",
-    )
-    # Replace rules so we never stack duplicates; skip loopback.
-    _nft("flush", "chain", NFT_FAMILY, NFT_TABLE, "input")
-    # The flush also removes the L7 escalate drop rule (same chain): make the
-    # next escalation re-check instead of trusting its cached ensure.
-    try:
-        from core import l7_escalate
 
-        l7_escalate.invalidate_nft_ready()
-    except Exception:
-        pass
-    _nft(
-        "add",
-        "rule",
-        NFT_FAMILY,
-        NFT_TABLE,
-        "input",
-        "iif",
-        "!=",
-        "lo",
-        "ip",
-        "saddr",
-        "@" + NFT_FEED_SET,
-        "drop",
-    )
-
-    # Batch add elements (chunk to avoid huge argv).
-    chunk = 200
-    added = 0
-    for i in range(0, len(cidrs), chunk):
-        part = cidrs[i : i + chunk]
-        elems = ", ".join(part)
-        ok, err = _nft(
-            "add",
-            "element",
-            NFT_FAMILY,
-            NFT_TABLE,
-            NFT_FEED_SET,
-            "{",
-            elems,
-            "}",
-        )
-        if not ok:
-            return False, f"add element: {err}"
-        added += len(part)
-    return True, f"nft loaded {added} cidrs"
+def _apply_nft_locked(esc, cidrs: List[str]) -> Tuple[bool, str]:
+    t = f"{NFT_FAMILY} {NFT_TABLE}"
+    err = ""
+    for _attempt in range(2):
+        layout = esc.nft_list_table(NFT_FAMILY, NFT_TABLE)
+        script = [
+            f"add table {t}",
+            f"add set {t} {NFT_FEED_SET} {{ type ipv4_addr; flags interval; }}",
+            f"flush set {t} {NFT_FEED_SET}",
+        ]
+        chunk = 1000
+        for i in range(0, len(cidrs), chunk):
+            script.append(
+                f"add element {t} {NFT_FEED_SET} {{ {', '.join(cidrs[i : i + chunk])} }}"
+            )
+        script += [
+            f"add chain {t} {NFT_FEED_CHAIN} {{ type filter hook input priority 0; policy accept; }}",
+            # Replace rules so we never stack duplicates; skip loopback.
+            f"flush chain {t} {NFT_FEED_CHAIN}",
+            f'add rule {t} {NFT_FEED_CHAIN} iif != "lo" ip saddr @{NFT_FEED_SET} drop',
+        ]
+        script += esc.legacy_rule_cleanup(layout, NFT_FEED_SET, NFT_FAMILY, NFT_TABLE)
+        ok, err = esc.nft_run_script(script, timeout=60)
+        if ok:
+            return True, f"nft loaded {len(cidrs)} cidrs"
+        # Legacy handles may have moved under a concurrent escalate ensure.
+    return False, f"nft apply: {err}"
 
 
 def sync_feeds_once() -> Dict:
