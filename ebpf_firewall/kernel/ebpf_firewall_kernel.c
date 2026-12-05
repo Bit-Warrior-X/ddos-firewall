@@ -40,6 +40,15 @@
 
 volatile struct global_firewall_config global_fw_config SEC(".bss");
 
+/* 1 = the shadow detector has checked that mitigation_mode holds no entries, so
+ * mitigation_mode_for() can answer MODE_OFF without probing the map (two misses
+ * per packet in peacetime). Kept in its own section so the whole-struct .bss
+ * writes from userspace never touch it. The default 0 means "map may hold
+ * entries": an older userspace that never sets the flag keeps the old lookups,
+ * and the writer clears the flag before inserting any entry, so stale entries
+ * left by a dead detector still reach the fail-closed watchdog check. */
+volatile __u32 mitigation_mode_empty SEC(".data.mitmode") = 0;
+
 /* Tail call map:
  * Key 0 -> xdp_parse_syn
  * Key 1 -> xdp_parse_ack
@@ -1208,9 +1217,15 @@ static __always_inline int socket_conn_cap_over(__u32 src, __u32 src_cap, __u32 
     return 0;
 }
 
-/* Effective mitigation mode for {dst,class}; host-wide fallback dst=0. */
-static __always_inline __u8 mitigation_mode_for(__u32 dst, __u8 class, __u64 now)
+/* Effective mitigation mode for {dst,class}; host-wide fallback dst=0.
+ * Samples the clock into *now only when it returns a mode other than MODE_OFF,
+ * so peacetime packets skip bpf_ktime_get_ns(); callers use *now only then.
+ * (Do not branch on *now being 0 in xdp_main: a branch on a known constant
+ * marks it precise and roughly doubles the verifier's explored states.) */
+static __always_inline __u8 mitigation_mode_for(__u32 dst, __u8 class, __u64 *now)
 {
+    if (mitigation_mode_empty)
+        return MODE_OFF;
     struct det_key k = { .dst = dst, .class = class };
     struct mode_val *m = bpf_map_lookup_elem(&mitigation_mode, &k);
     if ((!m || m->mode == MODE_OFF) && dst != 0) {
@@ -1220,7 +1235,8 @@ static __always_inline __u8 mitigation_mode_for(__u32 dst, __u8 class, __u64 now
     if (!m || m->mode == MODE_OFF)
         return MODE_OFF;
     /* Watchdog fail-closed: stale publish → keep drop-invalid, not observe-only. */
-    if (m->expires_ns != 0 && now > m->expires_ns)
+    *now = bpf_ktime_get_ns();
+    if (m->expires_ns != 0 && *now > m->expires_ns)
         return MODE_DROP_INVALID;
     return m->mode;
 }
@@ -1407,7 +1423,7 @@ static __always_inline __u8 det_classify_and_invalid(
         return DET_CLASS_UDP;
     if (iph->protocol == IPPROTO_GRE)
         return DET_CLASS_GRE;
-    if (!have_tcp)
+    if (!have_tcp || !l4)
         return DET_CLASS_OTHER;
 
     struct tcphdr *tcph = l4;
@@ -1499,6 +1515,333 @@ static __always_inline __u8 det_classify_and_invalid(
 }
 
 /*=============================================================================================================
+ *                         Phase 4–5 mitigation (IPv4), global subprogram
+ *  A global (non-static, noinline) function is verified once on its own instead of
+ *  once per path through xdp_main, which kept xdp_main near the 1M-instruction
+ *  verifier limit. Arguments are scalars + ctx (see L3_OFF_MASK).
+ *  Returns MITIGATE_CONTINUE or the XDP verdict (drop accounting done here).
+ *============================================================================================================*/
+#define MITIGATE_CONTINUE (-1)
+
+/* Packet pointers cannot be passed to a global subprogram, so xdp_main passes
+ * the L3 offset it already parsed (Ethernet + at most two VLAN tags = 22). The
+ * mask bounds the offset on the very register used for the pointer add; a
+ * separate `> 22` test can be applied by clang to another copy of the value,
+ * which the verifier then rejects. */
+#define L3_OFF_MASK 0x1f
+
+static __always_inline int mit_drop(__u64 packet_size)
+{
+    __u32 k = 0;
+    struct traffic_stats_config *ts = bpf_map_lookup_elem(&global_income_pkt_traffic, &k);
+    if (ts)
+        ts->blocked_traffic += packet_size;
+    return XDP_DROP;
+}
+
+/* det_classify_and_invalid() + det_count() as a global subprogram, verified once
+ * on its own: its flag branches used to multiply the states of everything after
+ * it in xdp_main. Returns dclass | hdr_bad << 8 (DET_CLASS_OTHER on bad bounds). */
+__attribute__((noinline))
+__u32 xdp_classify_v4(struct xdp_md *ctx, __u32 l3_off)
+{
+    void *data     = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __u64 packet_size = (__u64)((unsigned long)data_end - (unsigned long)data);
+
+    struct iphdr *iph = data + (l3_off & L3_OFF_MASK);
+    if ((void *)(iph + 1) > data_end)
+        return DET_CLASS_OTHER;
+
+    /* Same view as xdp_main: l4 is only set for a bounds-checked TCP header. */
+    __u8 have_tcp = 0;
+    __u8 tcp_syn = 0, tcp_ack = 0, tcp_fin = 0, tcp_rst = 0, tcp_psh = 0, tcp_urg = 0;
+    void *l4 = NULL;
+    if (iph->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcph = (void *)iph + iph->ihl * 4;
+        if ((void *)(tcph + 1) <= data_end) {
+            have_tcp = 1;
+            l4 = tcph;
+            tcp_syn = tcph->syn;
+            tcp_ack = tcph->ack;
+            tcp_fin = tcph->fin;
+            tcp_rst = tcph->rst;
+            tcp_psh = tcph->psh;
+            tcp_urg = tcph->urg;
+        }
+    }
+    __u8 hdr_bad = 0;
+    __u8 dclass = det_classify_and_invalid(
+        iph, l4, data_end, have_tcp,
+        tcp_syn, tcp_ack, tcp_fin, tcp_rst, tcp_psh, tcp_urg, &hdr_bad);
+    det_count(iph->daddr, dclass, packet_size);
+    return (__u32)dclass | ((__u32)hdr_bad << 8);
+}
+
+__attribute__((noinline))
+int xdp_mitigate_v4(struct xdp_md *ctx, __u32 l3_off, __u32 dclass_arg)
+{
+    void *data     = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __u64 packet_size = (__u64)((unsigned long)data_end - (unsigned long)data);
+    __u8 dclass = (__u8)dclass_arg;
+
+    struct iphdr *iph = data + (l3_off & L3_OFF_MASK);
+    if ((void *)(iph + 1) > data_end)
+        return MITIGATE_CONTINUE;
+
+    __u32 src_ip = iph->saddr;
+    __u32 dst_ip = iph->daddr;
+    __u64 now = 0;   /* set by mitigation_mode_for() unless mode is MODE_OFF */
+    __u8 mode = mitigation_mode_for(dst_ip, dclass, &now);
+    if (mode == MODE_OFF)
+        return MITIGATE_CONTINUE;
+
+    /* Same view as xdp_main: l4 is only set for a bounds-checked TCP header. */
+    __u8 have_tcp = 0;
+    __u8 tcp_syn = 0, tcp_ack = 0, tcp_fin = 0, tcp_rst = 0;
+    void *l4 = NULL;
+    if (iph->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcph = (void *)iph + iph->ihl * 4;
+        if ((void *)(tcph + 1) <= data_end) {
+            have_tcp = 1;
+            l4 = tcph;
+            tcp_syn = tcph->syn;
+            tcp_ack = tcph->ack;
+            tcp_fin = tcph->fin;
+            tcp_rst = tcph->rst;
+        }
+    }
+
+    if (should_drop_invalid(ctx, iph, dclass, mode, have_tcp, l4, data_end,
+                            tcp_syn, tcp_ack, tcp_fin, tcp_rst)) {
+        count_drop_invalid();
+        return mit_drop(packet_size);
+    }
+    if (mode >= MODE_RATE_LIMIT || mode >= MODE_DST_CAP) {
+        __u32 lim_key = dclass;
+        struct mode_limits *lim = bpf_map_lookup_elem(&mode_limits, &lim_key);
+        if (lim) {
+            if (mode >= MODE_RATE_LIMIT &&
+                src_bucket_over(src_ip, dclass, now, lim->src_pps)) {
+                count_drop_mode2();
+                return mit_drop(packet_size);
+            }
+            /* HANDSHAKE: new-flow rate per source (SYNs creating new 4-tuples). */
+            if (mode >= MODE_RATE_LIMIT && dclass == DET_CLASS_SYN &&
+                lim->new_flow_pps > 0 &&
+                src_new_flow_over(src_ip, now, lim->new_flow_pps)) {
+                count_drop_mode2();
+                return mit_drop(packet_size);
+            }
+            /* SOCKET: connection-attempt caps per src and /24.
+             * Report as SOCKET (not silent SYN drop) so backend sees IPs. */
+            if (mode >= MODE_RATE_LIMIT && dclass == DET_CLASS_SYN &&
+                (lim->socket_src_cap > 0 || lim->socket_prefix24_cap > 0)) {
+                int cap_hit = socket_conn_cap_over(src_ip, lim->socket_src_cap,
+                                                   lim->socket_prefix24_cap, now);
+                if (cap_hit) {
+                    count_drop_mode2();
+                    det_count(dst_ip, DET_CLASS_SOCKET, packet_size);
+                    __u64 *bl = bpf_map_lookup_elem(&blocked_ips, &src_ip);
+                    if (bl || cap_hit == SOCKET_CAP_P24)
+                        return mit_drop(packet_size);
+                    __u32 k = 0;
+                    struct traffic_stats_config *ts =
+                        bpf_map_lookup_elem(&global_income_pkt_traffic, &k);
+                    if (!ts)
+                        return XDP_DROP;
+                    return block_ip_with_event(src_ip, now,
+                        EVENT_TCP_SOCKET_ATTACK_FIXED_BLOCK, ts, packet_size);
+                }
+            }
+            /* Per-flow DATA limit (layer 4). */
+            if (mode >= MODE_RATE_LIMIT && have_tcp && l4 &&
+                dclass == DET_CLASS_DATA && lim->flow_pps > 0) {
+                struct tcphdr *tcph_fl = l4;
+                if ((void *)(tcph_fl + 1) <= data_end) {
+                    __u16 plen = tcp_payload_bytes(iph, tcph_fl);
+                    if (flow_observe_and_limit(iph, tcph_fl, now, packet_size,
+                                               plen, mode, lim->flow_pps)) {
+                        count_drop_flow();
+                        return mit_drop(packet_size);
+                    }
+                }
+            } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
+                       (void *)((struct tcphdr *)l4 + 1) <= data_end) {
+                /* Keep DATA flow windows warm for the per-flow limit. Only DATA is
+                 * observed: `flows` is consumed solely by that limit, and inserting
+                 * every SYN/ACK into the 1M-entry LRU was pure overhead. */
+                struct tcphdr *tcph_fl = l4;
+                flow_observe_and_limit(iph, tcph_fl, now, packet_size,
+                                       tcp_payload_bytes(iph, tcph_fl), 0, 0);
+            }
+            if (mode >= MODE_DST_CAP &&
+                dst_cap_over(dst_ip, dclass, now, lim->dst_pps)) {
+                count_drop_mode3();
+                return mit_drop(packet_size);
+            }
+        }
+    } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
+               (void *)((struct tcphdr *)l4 + 1) <= data_end) {
+        /* DROP_INVALID: observe DATA flows so their 1 s windows are already
+         * running when the class escalates to RATE_LIMIT. Not in peacetime
+         * (MODE_OFF returns above): only the per-flow limit reads `flows`
+         * (userspace never does), a window older than 1 s is reset on the next
+         * packet anyway, and this LRU lookup/insert was paid by every data segment. */
+        struct tcphdr *tcph_fl = l4;
+        flow_observe_and_limit(iph, tcph_fl, now, packet_size,
+                               tcp_payload_bytes(iph, tcph_fl), 0, 0);
+    }
+    return MITIGATE_CONTINUE;
+}
+
+/* IPv6 path of xdp_main as a global subprogram (verified once, separately).
+ * Returns the XDP verdict. */
+__attribute__((noinline))
+int xdp_handle_v6(struct xdp_md *ctx, __u32 l3_off)
+{
+    void *data     = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __u64 packet_size = (__u64)((unsigned long)data_end - (unsigned long)data);
+    struct ethhdr *eth = data;
+    __u32 key = 0;
+    struct traffic_stats_config *traffic_stats = bpf_map_lookup_elem(&global_income_pkt_traffic, &key);
+    if (!traffic_stats)
+        return XDP_PASS;
+    struct ipv6hdr *ip6 = data + (l3_off & L3_OFF_MASK);
+    if ((void *)(ip6 + 1) > data_end) {
+        traffic_stats->other += packet_size;
+        return XDP_PASS;
+    }
+    __u8 nexthdr = 0;
+    void *l4v6 = ipv6_skip_exthdr(ip6, data_end, &nexthdr);
+    __u32 dst6 = ipv6_addr_hash(&ip6->daddr);
+    __u32 src6 = ipv6_addr_hash(&ip6->saddr);
+    __u8 dclass6 = DET_CLASS_OTHER;
+    __u8 tcp_syn6 = 0, tcp_ack6 = 0, tcp_fin6 = 0, tcp_rst6 = 0;
+    __u8 tcp_psh6 = 0, tcp_urg6 = 0;
+
+    if (nexthdr == IPPROTO_TCP && l4v6 &&
+        (void *)((struct tcphdr *)l4v6 + 1) <= data_end) {
+        struct tcphdr *t6 = l4v6;
+        traffic_stats->tcp += packet_size;
+        tcp_syn6 = t6->syn; tcp_ack6 = t6->ack;
+        tcp_fin6 = t6->fin; tcp_rst6 = t6->rst;
+        tcp_psh6 = t6->psh; tcp_urg6 = t6->urg;
+        if (tcp_syn6 && tcp_ack6)
+            dclass6 = DET_CLASS_SYNACK;
+        else if (tcp_syn6)
+            dclass6 = DET_CLASS_SYN;
+        else if (tcp_rst6)
+            dclass6 = DET_CLASS_RST;
+        else if (tcp_ack6) {
+            __u32 doff6 = (__u32)t6->doff * 4;
+            __u16 plen6 = bpf_ntohs(ip6->payload_len);
+            /* Same as IPv4: only PSH+ACK+payload → DATA/STOMP. */
+            if (plen6 > doff6 && tcp_psh6 && !tcp_syn6 && !tcp_rst6)
+                dclass6 = DET_CLASS_DATA;
+            else if (tcp_fin6)
+                dclass6 = DET_CLASS_FIN;
+            else
+                dclass6 = DET_CLASS_ACK;
+        } else {
+            dclass6 = DET_CLASS_SOCKET;
+        }
+        /* Flag anomalies */
+        if ((!tcp_syn6 && !tcp_ack6 && !tcp_fin6 && !tcp_rst6 &&
+             !tcp_psh6 && !tcp_urg6) ||
+            (tcp_syn6 && tcp_fin6) || (tcp_syn6 && tcp_rst6) ||
+            (tcp_syn6 && tcp_urg6) ||
+            (tcp_fin6 && !tcp_ack6 && !tcp_syn6 && !tcp_rst6))
+            dclass6 = DET_CLASS_SOCKET;
+        if (tcp_syn6 && !tcp_ack6)
+            traffic_stats->syn += packet_size;
+    } else if (nexthdr == IPPROTO_UDP) {
+        traffic_stats->udp += packet_size;
+        dclass6 = DET_CLASS_UDP;
+    } else if (nexthdr == IPPROTO_ICMPV6) {
+        traffic_stats->icmp += packet_size;
+        dclass6 = DET_CLASS_ICMP;
+    } else {
+        traffic_stats->other += packet_size;
+    }
+
+    det_count(dst6, dclass6, packet_size);
+    if (!global_fw_config.g_config.svc.ipv6_enabled) {
+        traffic_stats->other += packet_size;
+        return XDP_PASS; /* observe-only when ipv6=0 */
+    }
+    if (src6 == dst6 || dclass6 == DET_CLASS_SOCKET) {
+        count_drop_invalid();
+        traffic_stats->blocked_traffic += packet_size;
+        return XDP_DROP;
+    }
+
+    __u64 now6 = 0;
+    volatile struct global_config *gcfg6 = &global_fw_config.g_config;
+    if (gcfg6->enforce_drop_invalid) {
+        __u8 mode6 = mitigation_mode_for(dst6, dclass6, &now6);
+        if (mode6 >= MODE_DROP_INVALID) {
+            /* UDP allowlist / reflection (same maps as v4). */
+            if (dclass6 == DET_CLASS_UDP && l4v6 &&
+                (void *)((struct udphdr *)l4v6 + 1) <= data_end) {
+                struct udphdr *uh6 = l4v6;
+                __u16 dport = bpf_ntohs(uh6->dest);
+                __u16 sport = bpf_ntohs(uh6->source);
+                if (bpf_map_lookup_elem(&udp_reflection_sports, &sport) ||
+                    !bpf_map_lookup_elem(&udp_allowed_dports, &dport)) {
+                    count_drop_invalid();
+                    traffic_stats->blocked_traffic += packet_size;
+                    return XDP_DROP;
+                }
+            }
+            if (nexthdr == IPPROTO_TCP && l4v6 &&
+                (void *)((struct tcphdr *)l4v6 + 1) <= data_end) {
+                struct tcphdr *t6 = l4v6;
+                /* IPv6 SYN cookie via XDP_TX when mitigating. */
+                if (dclass6 == DET_CLASS_SYN && mode6 >= MODE_DROP_INVALID) {
+                    int cret = syn_cookie_tx_reply_v6(ctx, eth, ip6, t6);
+                    if (cret == XDP_TX) {
+                        traffic_stats->blocked_traffic += packet_size;
+                        return XDP_TX;
+                    }
+                    traffic_stats->blocked_traffic += packet_size;
+                    return XDP_DROP;
+                }
+                if (!tcp_syn6 && (dclass6 == DET_CLASS_ACK ||
+                                  dclass6 == DET_CLASS_DATA ||
+                                  dclass6 == DET_CLASS_RST)) {
+                    /* No grace entry: syn_validated_ips is keyed by IPv4
+                     * address, and a folded v6 hash could equal (and grant
+                     * grace to) an arbitrary IPv4 source. */
+                    if (tcp_ack6 && !tcp_rst6 && !tcp_fin6 &&
+                        bpf_tcp_raw_check_syncookie_ipv6(ip6, t6) == 0)
+                        return XDP_PASS;
+                }
+            }
+            if (mode6 >= MODE_RATE_LIMIT) {
+                __u32 lim_key = dclass6;
+                struct mode_limits *lim = bpf_map_lookup_elem(&mode_limits, &lim_key);
+                if (lim && lim->src_pps > 0 &&
+                    src_bucket_over(src6, dclass6, now6, lim->src_pps)) {
+                    count_drop_mode2();
+                    traffic_stats->blocked_traffic += packet_size;
+                    return XDP_DROP;
+                }
+                if (lim && mode6 >= MODE_DST_CAP && lim->dst_pps > 0 &&
+                    dst_cap_over(dst6, dclass6, now6, lim->dst_pps)) {
+                    count_drop_mode3();
+                    traffic_stats->blocked_traffic += packet_size;
+                    return XDP_DROP;
+                }
+            }
+        }
+    }
+    return XDP_PASS;
+}
+
+/*=============================================================================================================
  *                                      XDP Main
  *============================================================================================================*/
 SEC("xdp")
@@ -1529,138 +1872,8 @@ int xdp_main(struct xdp_md *ctx) {
         return XDP_PASS;
     }
 
-    if (eth_proto == ETH_P_IPV6) {
-        struct ipv6hdr *ip6 = l3;
-        if ((void *)(ip6 + 1) > data_end) {
-            traffic_stats->other += packet_size;
-            return XDP_PASS;
-        }
-        __u8 nexthdr = 0;
-        void *l4v6 = ipv6_skip_exthdr(ip6, data_end, &nexthdr);
-        __u32 dst6 = ipv6_addr_hash(&ip6->daddr);
-        __u32 src6 = ipv6_addr_hash(&ip6->saddr);
-        __u8 dclass6 = DET_CLASS_OTHER;
-        __u8 tcp_syn6 = 0, tcp_ack6 = 0, tcp_fin6 = 0, tcp_rst6 = 0;
-        __u8 tcp_psh6 = 0, tcp_urg6 = 0;
-
-        if (nexthdr == IPPROTO_TCP && l4v6 &&
-            (void *)((struct tcphdr *)l4v6 + 1) <= data_end) {
-            struct tcphdr *t6 = l4v6;
-            traffic_stats->tcp += packet_size;
-            tcp_syn6 = t6->syn; tcp_ack6 = t6->ack;
-            tcp_fin6 = t6->fin; tcp_rst6 = t6->rst;
-            tcp_psh6 = t6->psh; tcp_urg6 = t6->urg;
-            if (tcp_syn6 && tcp_ack6)
-                dclass6 = DET_CLASS_SYNACK;
-            else if (tcp_syn6)
-                dclass6 = DET_CLASS_SYN;
-            else if (tcp_rst6)
-                dclass6 = DET_CLASS_RST;
-            else if (tcp_ack6) {
-                __u32 doff6 = (__u32)t6->doff * 4;
-                __u16 plen6 = bpf_ntohs(ip6->payload_len);
-                /* Same as IPv4: only PSH+ACK+payload → DATA/STOMP. */
-                if (plen6 > doff6 && tcp_psh6 && !tcp_syn6 && !tcp_rst6)
-                    dclass6 = DET_CLASS_DATA;
-                else if (tcp_fin6)
-                    dclass6 = DET_CLASS_FIN;
-                else
-                    dclass6 = DET_CLASS_ACK;
-            } else {
-                dclass6 = DET_CLASS_SOCKET;
-            }
-            /* Flag anomalies */
-            if ((!tcp_syn6 && !tcp_ack6 && !tcp_fin6 && !tcp_rst6 &&
-                 !tcp_psh6 && !tcp_urg6) ||
-                (tcp_syn6 && tcp_fin6) || (tcp_syn6 && tcp_rst6) ||
-                (tcp_syn6 && tcp_urg6) ||
-                (tcp_fin6 && !tcp_ack6 && !tcp_syn6 && !tcp_rst6))
-                dclass6 = DET_CLASS_SOCKET;
-            if (tcp_syn6 && !tcp_ack6)
-                traffic_stats->syn += packet_size;
-        } else if (nexthdr == IPPROTO_UDP) {
-            traffic_stats->udp += packet_size;
-            dclass6 = DET_CLASS_UDP;
-        } else if (nexthdr == IPPROTO_ICMPV6) {
-            traffic_stats->icmp += packet_size;
-            dclass6 = DET_CLASS_ICMP;
-        } else {
-            traffic_stats->other += packet_size;
-        }
-
-        det_count(dst6, dclass6, packet_size);
-        if (!global_fw_config.g_config.svc.ipv6_enabled) {
-            traffic_stats->other += packet_size;
-            return XDP_PASS; /* observe-only when ipv6=0 */
-        }
-        if (src6 == dst6 || dclass6 == DET_CLASS_SOCKET) {
-            count_drop_invalid();
-            traffic_stats->blocked_traffic += packet_size;
-            return XDP_DROP;
-        }
-
-        __u64 now6 = bpf_ktime_get_ns();
-        volatile struct global_config *gcfg6 = &global_fw_config.g_config;
-        if (gcfg6->enforce_drop_invalid) {
-            __u8 mode6 = mitigation_mode_for(dst6, dclass6, now6);
-            if (mode6 >= MODE_DROP_INVALID) {
-                /* UDP allowlist / reflection (same maps as v4). */
-                if (dclass6 == DET_CLASS_UDP && l4v6 &&
-                    (void *)((struct udphdr *)l4v6 + 1) <= data_end) {
-                    struct udphdr *uh6 = l4v6;
-                    __u16 dport = bpf_ntohs(uh6->dest);
-                    __u16 sport = bpf_ntohs(uh6->source);
-                    if (bpf_map_lookup_elem(&udp_reflection_sports, &sport) ||
-                        !bpf_map_lookup_elem(&udp_allowed_dports, &dport)) {
-                        count_drop_invalid();
-                        traffic_stats->blocked_traffic += packet_size;
-                        return XDP_DROP;
-                    }
-                }
-                if (nexthdr == IPPROTO_TCP && l4v6 &&
-                    (void *)((struct tcphdr *)l4v6 + 1) <= data_end) {
-                    struct tcphdr *t6 = l4v6;
-                    /* IPv6 SYN cookie via XDP_TX when mitigating. */
-                    if (dclass6 == DET_CLASS_SYN && mode6 >= MODE_DROP_INVALID) {
-                        int cret = syn_cookie_tx_reply_v6(ctx, eth, ip6, t6);
-                        if (cret == XDP_TX) {
-                            traffic_stats->blocked_traffic += packet_size;
-                            return XDP_TX;
-                        }
-                        traffic_stats->blocked_traffic += packet_size;
-                        return XDP_DROP;
-                    }
-                    if (!tcp_syn6 && (dclass6 == DET_CLASS_ACK ||
-                                      dclass6 == DET_CLASS_DATA ||
-                                      dclass6 == DET_CLASS_RST)) {
-                        /* No grace entry: syn_validated_ips is keyed by IPv4
-                         * address, and a folded v6 hash could equal (and grant
-                         * grace to) an arbitrary IPv4 source. */
-                        if (tcp_ack6 && !tcp_rst6 && !tcp_fin6 &&
-                            bpf_tcp_raw_check_syncookie_ipv6(ip6, t6) == 0)
-                            return XDP_PASS;
-                    }
-                }
-                if (mode6 >= MODE_RATE_LIMIT) {
-                    __u32 lim_key = dclass6;
-                    struct mode_limits *lim = bpf_map_lookup_elem(&mode_limits, &lim_key);
-                    if (lim && lim->src_pps > 0 &&
-                        src_bucket_over(src6, dclass6, now6, lim->src_pps)) {
-                        count_drop_mode2();
-                        traffic_stats->blocked_traffic += packet_size;
-                        return XDP_DROP;
-                    }
-                    if (lim && mode6 >= MODE_DST_CAP && lim->dst_pps > 0 &&
-                        dst_cap_over(dst6, dclass6, now6, lim->dst_pps)) {
-                        count_drop_mode3();
-                        traffic_stats->blocked_traffic += packet_size;
-                        return XDP_DROP;
-                    }
-                }
-            }
-        }
-        return XDP_PASS;
-    }
+    if (eth_proto == ETH_P_IPV6)
+        return xdp_handle_v6(ctx, (__u32)((long)l3 - (long)data));
 
     if (eth_proto != ETH_P_IP) {
         traffic_stats->other += packet_size;
@@ -1711,22 +1924,23 @@ int xdp_main(struct xdp_md *ctx) {
     __u32 dst_ip = iph->daddr;
 
     /* Phase 1 H2/M6: count {dst,class} before any verdict, including whitelist. */
-    __u8 hdr_bad = 0;
-    __u8 dclass = det_classify_and_invalid(
-        iph, l4, data_end, have_tcp,
-        tcp_syn, tcp_ack, tcp_fin, tcp_rst, tcp_psh, tcp_urg, &hdr_bad);
-    det_count(dst_ip, dclass, packet_size);
+    __u32 l3_off = (__u32)((long)l3 - (long)data);
+    __u32 cls = xdp_classify_v4(ctx, l3_off);
+    __u8 dclass = cls & 0xff;
+    __u8 hdr_bad = (cls >> 8) & 1;
 
     __u8 *whitelisted = bpf_map_lookup_elem(&allowed_ips, &src_ip);
     if (whitelisted)
         return XDP_PASS;
 
-    __u64 now = bpf_ktime_get_ns();
-
     /* Blocklist check first, so every drop of a blocked source is accounted to it
      * (blocked_drop_stats) instead of to stage 0 / mitigation counters. */
     __u64 *blocked_exp = bpf_map_lookup_elem(&blocked_ips, &src_ip);
     if (blocked_exp) {
+        /* The clock is read only where a verdict needs it (blocked entry, mode
+         * other than OFF, fragment event): established and peacetime packets
+         * never pay for bpf_ktime_get_ns(). */
+        __u64 now = bpf_ktime_get_ns();
         if (now < *blocked_exp) {
             struct tcphdr *btcp = NULL;
             if (have_tcp && l4 && (void *)((struct tcphdr *)l4 + 1) <= data_end)
@@ -1777,96 +1991,18 @@ int xdp_main(struct xdp_md *ctx) {
         struct tcphdr *ctcp = l4;
         if (bpf_ntohs(iph->tot_len) == (__u16)(iph->ihl * 4 + ctcp->doff * 4) &&
             bpf_tcp_raw_check_syncookie_ipv4(iph, ctcp) == 0) {
-            __u64 grace = now + SYN_GRACE_PERIOD_NS;
+            __u64 grace = bpf_ktime_get_ns() + SYN_GRACE_PERIOD_NS;
             __u32 sip = iph->saddr;
             bpf_map_update_elem(&syn_validated_ips, &sip, &grace, BPF_ANY);
             count_valid_pass(PASS_REASON_COOKIE);
         }
     }
 
-    /* Phase 4–5: adaptive mitigation modes. */
-    if (gcfg->enforce_drop_invalid) {
-        __u8 mode = mitigation_mode_for(dst_ip, dclass, now);
-        if (should_drop_invalid(ctx, iph, dclass, mode, have_tcp, l4, data_end,
-                                tcp_syn, tcp_ack, tcp_fin, tcp_rst)) {
-            count_drop_invalid();
-            traffic_stats->blocked_traffic += packet_size;
-            return XDP_DROP;
-        }
-        if (mode >= MODE_RATE_LIMIT || mode >= MODE_DST_CAP) {
-            __u32 lim_key = dclass;
-            struct mode_limits *lim = bpf_map_lookup_elem(&mode_limits, &lim_key);
-            if (lim) {
-                if (mode >= MODE_RATE_LIMIT &&
-                    src_bucket_over(src_ip, dclass, now, lim->src_pps)) {
-                    count_drop_mode2();
-                    traffic_stats->blocked_traffic += packet_size;
-                    return XDP_DROP;
-                }
-                /* HANDSHAKE: new-flow rate per source (SYNs creating new 4-tuples). */
-                if (mode >= MODE_RATE_LIMIT && dclass == DET_CLASS_SYN &&
-                    lim->new_flow_pps > 0 &&
-                    src_new_flow_over(src_ip, now, lim->new_flow_pps)) {
-                    count_drop_mode2();
-                    traffic_stats->blocked_traffic += packet_size;
-                    return XDP_DROP;
-                }
-                /* SOCKET: connection-attempt caps per src and /24.
-                 * Report as SOCKET (not silent SYN drop) so backend sees IPs. */
-                if (mode >= MODE_RATE_LIMIT && dclass == DET_CLASS_SYN &&
-                    (lim->socket_src_cap > 0 || lim->socket_prefix24_cap > 0)) {
-                    int cap_hit = socket_conn_cap_over(src_ip, lim->socket_src_cap,
-                                                       lim->socket_prefix24_cap, now);
-                    if (cap_hit) {
-                        count_drop_mode2();
-                        det_count(dst_ip, DET_CLASS_SOCKET, packet_size);
-                        __u64 *bl = bpf_map_lookup_elem(&blocked_ips, &src_ip);
-                        if (bl || cap_hit == SOCKET_CAP_P24) {
-                            traffic_stats->blocked_traffic += packet_size;
-                            return XDP_DROP;
-                        }
-                        return block_ip_with_event(src_ip, now,
-                            EVENT_TCP_SOCKET_ATTACK_FIXED_BLOCK,
-                            traffic_stats, packet_size);
-                    }
-                }
-                /* Per-flow DATA limit (layer 4). */
-                if (mode >= MODE_RATE_LIMIT && have_tcp && l4 &&
-                    dclass == DET_CLASS_DATA && lim->flow_pps > 0) {
-                    struct tcphdr *tcph_fl = l4;
-                    if ((void *)(tcph_fl + 1) <= data_end) {
-                        __u16 plen = tcp_payload_bytes(iph, tcph_fl);
-                        if (flow_observe_and_limit(iph, tcph_fl, now, packet_size,
-                                                   plen, mode, lim->flow_pps)) {
-                            count_drop_flow();
-                            traffic_stats->blocked_traffic += packet_size;
-                            return XDP_DROP;
-                        }
-                    }
-                } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
-                           (void *)((struct tcphdr *)l4 + 1) <= data_end) {
-                    /* Keep DATA flow windows warm for the per-flow limit. Only DATA is
-                     * observed: `flows` is consumed solely by that limit, and inserting
-                     * every SYN/ACK into the 1M-entry LRU was pure overhead. */
-                    struct tcphdr *tcph_fl = l4;
-                    flow_observe_and_limit(iph, tcph_fl, now, packet_size,
-                                           tcp_payload_bytes(iph, tcph_fl), 0, 0);
-                }
-                if (mode >= MODE_DST_CAP &&
-                    dst_cap_over(dst_ip, dclass, now, lim->dst_pps)) {
-                    count_drop_mode3();
-                    traffic_stats->blocked_traffic += packet_size;
-                    return XDP_DROP;
-                }
-            }
-        } else if (dclass == DET_CLASS_DATA && have_tcp && l4 &&
-                   (void *)((struct tcphdr *)l4 + 1) <= data_end) {
-            /* Observe DATA flows when not in Attack (only the per-flow DATA limit reads
-             * `flows`), so windows are populated once mitigation turns on. */
-            struct tcphdr *tcph_fl = l4;
-            flow_observe_and_limit(iph, tcph_fl, now, packet_size,
-                                   tcp_payload_bytes(iph, tcph_fl), 0, 0);
-        }
+    /* Phase 4–5: adaptive mitigation modes (separately verified subprogram). */
+    if (gcfg->enforce_drop_invalid && !mitigation_mode_empty) {
+        int mv = xdp_mitigate_v4(ctx, l3_off, dclass);
+        if (mv != MITIGATE_CONTINUE)
+            return mv;
     }
 
     struct stats_config *pkt_stats = bpf_map_lookup_elem(&global_income_pkt_counter, &key);
@@ -1918,6 +2054,7 @@ int xdp_main(struct xdp_md *ctx) {
     if (tcp_seg_check) {
         __u16 frag_off_host = bpf_ntohs(iph->frag_off);
         if (frag_off_host & 0x1FFF) {
+            __u64 now = bpf_ktime_get_ns();
             __u64 *last = bpf_map_lookup_elem(&frag_event_last, &src_ip);
             if (!last || now - *last > FRAG_EVENT_INTERVAL_NS) {
                 struct event evt = {0};
@@ -2031,7 +2168,7 @@ SEC("xdp")
 int xdp_parse_syn(struct xdp_md *ctx) {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    __u64 now = bpf_ktime_get_ns();
+    __u64 now = 0;   /* sampled lazily: peacetime SYNs never need the clock */
     __u64 packet_size = ctx->data_end - ctx->data;
     __u32 key = 0;
 
@@ -2089,9 +2226,11 @@ int xdp_parse_syn(struct xdp_md *ctx) {
     volatile struct global_config *gcfg = &global_fw_config.g_config;
     __u8 syn_mitigating = g_atk->syn_attack;
     if (!syn_mitigating && gcfg->enforce_drop_invalid)
-        syn_mitigating = mitigation_mode_for(dst_ip, DET_CLASS_SYN, now) >= MODE_DROP_INVALID;
+        syn_mitigating = mitigation_mode_for(dst_ip, DET_CLASS_SYN, &now) >= MODE_DROP_INVALID;
     if (!syn_mitigating)
         return XDP_PASS;
+    if (!now)
+        now = bpf_ktime_get_ns();
 
     /* ======================================================================
      * ATTACK MODE — fixed window (all SYNs) + burst + cookie for the rest
@@ -2100,6 +2239,7 @@ int xdp_parse_syn(struct xdp_md *ctx) {
      * ====================================================================== */
 
     /* ---- Fixed window rate limiting (per-IP) — every SYN in Attack ---- */
+    __u8 syn_fresh = 0;   /* no fixed-window entry yet: first SYN of this source */
     {
         struct flood_stats *fixed_stats = bpf_map_lookup_elem(&syn_counter_fixed, &src_ip);
         if (fixed_stats) {
@@ -2112,7 +2252,10 @@ int xdp_parse_syn(struct xdp_md *ctx) {
         } else {
             struct flood_stats ns = {0}; ns.count = 1; ns.last_ts = now;
             bpf_map_update_elem(&syn_counter_fixed, &src_ip, &ns, BPF_ANY);
-            fixed_stats = bpf_map_lookup_elem(&syn_counter_fixed, &src_ip);
+            /* count == 1 can only be over a zero threshold */
+            if (config->syn_fixed_threshold == 0)
+                fixed_stats = bpf_map_lookup_elem(&syn_counter_fixed, &src_ip);
+            syn_fresh = 1;
         }
 
         if (fixed_stats && fixed_stats->count > config->syn_fixed_threshold) {
@@ -2137,9 +2280,14 @@ int xdp_parse_syn(struct xdp_md *ctx) {
         }
     }
 
-    /* ---- Burst detection ---- */
-    struct burst_state *state = bpf_map_lookup_elem(&burst_syn_state, &src_ip);
-    if (!state) {
+    /* ---- Burst detection ----
+     * Skipped for a source's first SYN (see DEFINE_FLOOD_HANDLER): under a spoofed
+     * flood that halves the LRU inserts; burst state starts with its second SYN. */
+    struct burst_state *state = syn_fresh ? NULL :
+                                bpf_map_lookup_elem(&burst_syn_state, &src_ip);
+    if (syn_fresh) {
+        /* no burst state for a one-SYN source */
+    } else if (!state) {
         struct burst_state ns = {0};
         ns.last_pkt_time = now; ns.last_reset = now; ns.current_burst_count = 1;
         bpf_map_update_elem(&burst_syn_state, &src_ip, &ns, BPF_ANY);
@@ -2278,6 +2426,18 @@ int FUNC_NAME(struct xdp_md *ctx) {                                             
         COUNT_PKT                                                                             \
         return XDP_PASS;                                                                      \
     }                                                                                         \
+    fixed_stats = bpf_map_lookup_elem(&FIXED_MAP, &src_ip);                                   \
+    if (!fixed_stats) {                                                                       \
+        /* First packet of a source in this Attack: one LRU insert instead of two.            \
+         * Burst state starts with the source's second packet, so a spoofed                   \
+         * one-packet source never gets one. A packet without a fixed entry is                \
+         * never over the fixed threshold, and only a leftover burst entry (fixed             \
+         * entry evicted first) could have blocked it before. */                              \
+        struct flood_stats ns = {0}; ns.count = 1; ns.last_ts = now;                          \
+        bpf_map_update_elem(&FIXED_MAP, &src_ip, &ns, BPF_ANY);                               \
+        COUNT_PKT                                                                             \
+        return XDP_PASS;                                                                      \
+    }                                                                                         \
     struct burst_state *state = bpf_map_lookup_elem(&BURST_MAP, &src_ip);                     \
     if (!state) {                                                                             \
         struct burst_state ns = {0};                                                          \
@@ -2322,15 +2482,11 @@ int FUNC_NAME(struct xdp_md *ctx) {                                             
         } else { state->current_burst_count++; }                                              \
         state->last_pkt_time = now;                                                           \
     }                                                                                         \
-    fixed_stats = bpf_map_lookup_elem(&FIXED_MAP, &src_ip);                                   \
-    if (fixed_stats) {                                                                        \
+    {                                                                                         \
         __u64 td = now - fixed_stats->last_ts;                                                \
         if (config->CONFIG_FIXED_DUR > 0 && td > config->CONFIG_FIXED_DUR) {                  \
             fixed_stats->count = 1; fixed_stats->last_ts = now;                               \
         } else { fixed_stats->count += 1; }                                                   \
-    } else {                                                                                  \
-        struct flood_stats ns = {0}; ns.count = 1; ns.last_ts = now;                          \
-        bpf_map_update_elem(&FIXED_MAP, &src_ip, &ns, BPF_ANY);                              \
     }                                                                                         \
     if (fixed_stats && fixed_stats->count > config->CONFIG_FIXED_THRESH) {                    \
         /* Emit + blacklist once on first cross; later packets only drop. */                  \
@@ -2685,7 +2841,7 @@ SEC("xdp")
 int xdp_parse_tcp_socket(struct xdp_md *ctx) {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    __u64 now = bpf_ktime_get_ns();
+    __u64 now = 0;   /* sampled lazily, see xdp_main */
     __u64 packet_size = ctx->data_end - ctx->data;
     __u32 key = 0;
     struct traffic_stats_config *traffic_stats = bpf_map_lookup_elem(&global_income_pkt_traffic, &key);
@@ -2729,7 +2885,7 @@ int xdp_parse_tcp_socket(struct xdp_md *ctx) {
     if (global_fw_config.g_config.prefer_adaptive) {
         volatile struct global_attack_stats *atk = &global_fw_config.g_attack_stats;
         if (!atk->socket_attack && !atk->fin_attack &&
-            mitigation_mode_for(ip->daddr, DET_CLASS_FIN, now) < MODE_RATE_LIMIT) {
+            mitigation_mode_for(ip->daddr, DET_CLASS_FIN, &now) < MODE_RATE_LIMIT) {
             if (null_xmas) {
                 traffic_stats->blocked_traffic += packet_size;
                 return XDP_DROP;
@@ -2737,6 +2893,8 @@ int xdp_parse_tcp_socket(struct xdp_md *ctx) {
             return XDP_PASS;
         }
     }
+    if (!now)
+        now = bpf_ktime_get_ns();
 
     /* FIN without ACK from non-established = suspicious. */
     __u8 odd_fin = ((flags & 0x01) && !(flags & 0x10) &&

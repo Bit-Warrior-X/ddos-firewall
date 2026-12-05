@@ -996,6 +996,35 @@ static __u64 shadow_mono_ns(void)
     return (__u64)ts.tv_sec * ONE_SECOND_NS + (__u64)ts.tv_nsec;
 }
 
+/* Kernel hint `mitigation_mode_empty` (.data.mitmode): 1 lets XDP skip the two
+ * mitigation_mode lookups per packet. This thread is the only writer of
+ * mitigation_mode, so the protocol is: clear the hint before inserting any entry,
+ * and set it only after seeing the map empty. Entries never coexist with hint=1,
+ * and stale entries of a dead detector still hit the watchdog (fail-closed). */
+static int mode_empty_fd = -1;
+static __u32 mode_empty_val; /* last value written; the kernel default is 0 */
+
+static void mode_empty_write(__u32 v)
+{
+    __u32 k = 0;
+    if (mode_empty_fd < 0)
+        return;
+    if (bpf_map_update_elem(mode_empty_fd, &k, &v, BPF_ANY) == 0)
+        mode_empty_val = v;
+    else
+        LOG_W("SHADOW: mitigation_mode_empty=%u update failed: %s\n", v, strerror(errno));
+}
+
+/* End of a sample: advertise an empty mode map (nothing published, all deleted). */
+static void mode_empty_refresh(int mode_fd)
+{
+    struct det_key k;
+    if (mode_empty_fd < 0 || mode_fd < 0 || mode_empty_val)
+        return;
+    if (bpf_map_get_next_key(mode_fd, NULL, &k) != 0 && errno == ENOENT)
+        mode_empty_write(1);
+}
+
 /* Publish mitigation mode for XDP (watchdog refresh every sample). */
 static void publish_mode(int mode_fd, __u32 dst, __u8 class,
                          const struct shadow_cell *cell, __u8 incident,
@@ -1018,6 +1047,11 @@ static void publish_mode(int mode_fd, __u32 dst, __u8 class,
     v.state = cell->state;
     v.incident = incident;
     v.expires_ns = shadow_mono_ns() + 5ULL * ONE_SECOND_NS;
+    if (mode_empty_val) {
+        mode_empty_write(0);
+        if (mode_empty_val)
+            return; /* XDP would not look: do not install an entry it ignores */
+    }
     bpf_map_update_elem(mode_fd, &k, &v, BPF_ANY);
 }
 
@@ -1142,6 +1176,9 @@ static void *shadow_worker(void *arg)
     int invalid_fd = bpf_object__find_map_fd_by_name(obj, "invalid_totals");
     int pass_fd = bpf_object__find_map_fd_by_name(obj, "valid_pass_reasons");
     int bss_fd = bpf_object__find_map_fd_by_name(obj, ".bss");
+    /* Absent in older kernel objects: then XDP always probes the map. */
+    mode_empty_fd = bpf_object__find_map_fd_by_name(obj, ".data.mitmode");
+    mode_empty_val = 0;
     __u64 pass_prev[PASS_REASON_MAX] = {0};
     __u64 pass_rate[PASS_REASON_MAX] = {0};
     int pass_have_prev = 0;
@@ -1497,6 +1534,8 @@ static void *shadow_worker(void *arg)
                 }
             }
         }
+
+        mode_empty_refresh(mode_fd);
 
         /* Periodic snapshot so operators can confirm detection is alive. */
         {
