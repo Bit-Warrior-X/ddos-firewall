@@ -2,6 +2,7 @@
 local ngx = ngx
 local cjson = require "cjson.safe"
 local redis = require "resty.redis"
+local site_resolver = require "resty.site_resolver"
 
 local _M = { _VERSION = "1.0.0" }
 
@@ -169,28 +170,139 @@ function _M.settings(site_id)
     return _M.get(site_id).settings
 end
 
-function _M.feed_cidrs()
+--- Parse "a.b.c.d" / "a.b.c.d/n" into an inclusive [lo, hi] IPv4 range
+--- (host bits of the network are ignored, as the old mask compare did).
+local function parse_cidr(cidr)
+    if type(cidr) ~= "string" then
+        return nil
+    end
+    local a, b, c, d, prefix = cidr:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)/(%d+)$")
+    if not a then
+        a, b, c, d = cidr:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+        if not a then
+            return nil
+        end
+        prefix = ""
+    end
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    if a > 255 or b > 255 or c > 255 or d > 255 then
+        return nil
+    end
+    local n = a * 16777216 + b * 65536 + c * 256 + d
+    if prefix == "" then
+        return n, n
+    end
+    prefix = tonumber(prefix)
+    if not prefix or prefix > 32 then
+        return nil
+    end
+    local size = 2 ^ (32 - prefix)
+    local lo = n - (n % size)
+    return lo, lo + size - 1
+end
+
+--- Sorted, merged range list: { los = {...}, his = {...}, n = count }.
+local function build_ranges(list)
+    local tmp = {}
+    for i = 1, #list do
+        local lo, hi = parse_cidr(list[i])
+        if lo then
+            tmp[#tmp + 1] = { lo, hi }
+        end
+    end
+    table.sort(tmp, function(x, y) return x[1] < y[1] end)
+    local los, his, n = {}, {}, 0
+    for i = 1, #tmp do
+        local lo, hi = tmp[i][1], tmp[i][2]
+        if n > 0 and lo <= his[n] + 1 then
+            if hi > his[n] then
+                his[n] = hi
+            end
+        else
+            n = n + 1
+            los[n] = lo
+            his[n] = hi
+        end
+    end
+    return { los = los, his = his, n = n }
+end
+
+local EMPTY_RANGES = { los = {}, his = {}, n = 0 }
+local feed_ranges = EMPTY_RANGES
+local feed_count = 0
+
+--- Refresh at most once per FEED_TTL per worker: feed_at moves forward before
+--- the Redis call (no stampede from concurrent requests), the shared circuit
+--- breaker is honoured, and the last good list is kept on any failure.
+local function refresh_feeds()
     local now = ngx.now()
     if feed_cidrs and (now - feed_at) < 30 then
-        return feed_cidrs
+        return
     end
-    local red = get_redis(500)
+    feed_at = now
+    if not feed_cidrs then
+        -- First load / invalidated: serve the previous parse until a fetch succeeds.
+        feed_cidrs = {}
+    end
+    if site_resolver.redis_down() then
+        return
+    end
+    local red, err = get_redis(500)
     if not red then
-        return feed_cidrs or {}
+        site_resolver.mark_redis_down(err)
+        return
     end
-    local raw = red:get(FEEDS_KEY)
+    local raw, gerr = red:get(FEEDS_KEY)
+    if gerr then
+        red:close()
+        return
+    end
     red:set_keepalive(10000, 100)
     local list = {}
     if raw and raw ~= ngx.null and raw ~= "" then
         local obj = cjson.decode(raw)
         if type(obj) == "table" and type(obj.cidrs) == "table" then
             list = obj.cidrs
+        else
+            -- Corrupt payload: keep the last good list.
+            return
         end
     end
     feed_cidrs = list
-    feed_at = now
-    return list
+    feed_count = #list
+    feed_ranges = feed_count > 0 and build_ranges(list) or EMPTY_RANGES
 end
+
+function _M.feed_cidrs()
+    refresh_feeds()
+    return feed_cidrs
+end
+
+--- Pre-parsed feed ranges plus the raw entry count (for the L7 size cap).
+function _M.feed_ranges()
+    refresh_feeds()
+    return feed_ranges, feed_count
+end
+
+--- Binary search an IPv4 integer in a ranges table from feed_ranges().
+function _M.ranges_contain(ranges, ip_int)
+    local los, his = ranges.los, ranges.his
+    local lo, hi = 1, ranges.n
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        if ip_int < los[mid] then
+            hi = mid - 1
+        elseif ip_int > his[mid] then
+            lo = mid + 1
+        else
+            return true
+        end
+    end
+    return false
+end
+
+_M._parse_cidr = parse_cidr
+_M._build_ranges = build_ranges
 
 local function subscriber(premature)
     if premature then

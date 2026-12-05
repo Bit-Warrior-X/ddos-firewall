@@ -2,8 +2,9 @@
 -- Flow: SNI host -> domain:{host} -> site_id -> ssl:{site_id} (PEM cert + key)
 --
 -- Cert updates are pushed by Angelos (SET ssl:{site_id} + PUBLISH ssl:updates).
--- Workers invalidate an L1 lrucache and bump a shared generation counter so every
--- worker reloads from Redis on the next full handshake.
+-- One worker (resty.leader lock) subscribes; it bumps a shared generation counter
+-- so every worker drops its L1 lrucache entries and reloads from Redis on the
+-- next full handshake.
 --
 -- Note: TLS session resumption can skip ssl_certificate_by_lua entirely and keep
 -- serving the previous certificate. server_ssl.conf disables session tickets and
@@ -112,6 +113,15 @@ local function load_ssl_for_host(host)
         end
         return nil, "redis_error:" .. tostring(err)
     end
+    -- The published domain map answers domain:{host} without Redis, and is
+    -- authoritative for unknown names once complete.
+    local mapped_id, authoritative = site_resolver.site_for_name(host)
+    if not mapped_id and authoritative then
+        if neg_cache then
+            neg_cache:set(host, gen, NEG_TTL)
+        end
+        return nil, "domain_not_found"
+    end
     if site_resolver.redis_down() then
         return redis_failed("circuit open")
     end
@@ -121,7 +131,10 @@ local function load_ssl_for_host(host)
         return redis_failed(err)
     end
 
-    local site_id, gerr = red:get("domain:" .. host)
+    local site_id, gerr = mapped_id, nil
+    if not site_id then
+        site_id, gerr = red:get("domain:" .. host)
+    end
     if gerr then
         red:close()
         return redis_failed(gerr)
@@ -273,78 +286,143 @@ local function handle_update_payload(payload)
     _M.invalidate(payload)
 end
 
-function _M.start_subscriber(premature)
-    if premature or ngx.worker.exiting() then
-        return
-    end
+-- One worker holds the subscription (resty.leader lock, renewed every read
+-- timeout); invalidation reaches the other workers through the shared gen.
+local SUB_LEADER = "ssl_cert_sub"
+local SUB_TTL = 15
+local SUB_TICK = 5
+local KEYSPACE_PREFIX = "__keyspace@0__:"
+local subscribing = false
 
+-- Narrowest notification source the server's notify-keyspace-events allows:
+-- keyspace events for ssl:* only, else every SET/DEL keyevent in DB 0.
+local function notification_patterns(red)
+    local res = red:config("get", "notify-keyspace-events")
+    local flags = type(res) == "table" and type(res[2]) == "string" and res[2] or ""
+    if flags:find("K", 1, true)
+            and (flags:find("A", 1, true) or (flags:find("g", 1, true) and flags:find("$", 1, true))) then
+        return { KEYSPACE_PREFIX .. "ssl:*" }
+    end
+    return { "__keyevent@0__:set", "__keyevent@0__:del" }
+end
+
+local function changed_ssl_key(msg)
+    -- keyspace: { "pmessage", pattern, "__keyspace@0__:ssl:7", "set" }
+    -- keyevent: { "pmessage", pattern, "__keyevent@0__:set", "ssl:7" }
+    local channel, payload = msg[3], msg[4]
+    if type(channel) == "string" and channel:sub(1, #KEYSPACE_PREFIX) == KEYSPACE_PREFIX then
+        return channel:sub(#KEYSPACE_PREFIX + 1)
+    end
+    if type(payload) == "string" and payload:sub(1, 4) == "ssl:" then
+        return payload
+    end
+    return nil
+end
+
+local function subscribe_loop()
+    local leader = require "resty.leader"
     local backoff = 1
-    while not ngx.worker.exiting() do
+    while not ngx.worker.exiting() and leader.hold(SUB_LEADER, SUB_TTL) do
         local red, err = get_redis(2000)
         if not red then
             ngx.log(ngx.ERR, "ssl_cert: subscriber redis failed: ", tostring(err))
             ngx.sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
+            backoff = math.min(backoff * 2, 10)
             goto continue
         end
 
-        red:set_timeout(5000)
-        local ok_sub, sub_err = red:subscribe("ssl:updates")
-        if not ok_sub then
-            ngx.log(ngx.ERR, "ssl_cert: subscribe failed: ", tostring(sub_err))
-            pcall(red.close, red)
-            ngx.sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
-            goto continue
-        end
+        do
+            red:set_timeout(5000)
+            local patterns = notification_patterns(red)
+            local ok_sub, sub_err = red:subscribe("ssl:updates")
+            if not ok_sub then
+                ngx.log(ngx.ERR, "ssl_cert: subscribe failed: ", tostring(sub_err))
+                pcall(red.close, red)
+                ngx.sleep(backoff)
+                backoff = math.min(backoff * 2, 10)
+                goto continue
+            end
 
-        -- Backup path when Angelos SET happens without PUBLISH (or publish is missed).
-        local ok_psub, psub_err = red:psubscribe("__keyevent@0__:set", "__keyevent@0__:del")
-        if not ok_psub then
-            ngx.log(ngx.WARN, "ssl_cert: keyevent psubscribe failed: ", tostring(psub_err))
-        end
+            -- Backup path when Angelos SET happens without PUBLISH (or publish is missed).
+            local ok_psub, psub_err = red:psubscribe(unpack(patterns))
+            if not ok_psub then
+                ngx.log(ngx.WARN, "ssl_cert: psubscribe failed: ", tostring(psub_err))
+            end
 
-        backoff = 1
-        ngx.log(ngx.INFO, "ssl_cert: subscribed to ssl:updates")
+            backoff = 1
+            -- Updates published while nobody was subscribed were missed.
+            _M.invalidate("subscribed")
+            ngx.log(ngx.INFO, "ssl_cert: subscribed to ssl:updates + ", table.concat(patterns, " "))
 
-        while not ngx.worker.exiting() do
-            local msg, read_err = red:read_reply()
-            if not msg then
-                if read_err ~= "timeout" then
-                    ngx.log(ngx.ERR, "ssl_cert: read_reply failed: ", tostring(read_err))
-                    break
-                end
-            elseif type(msg) == "table" then
-                if msg[1] == "message" and msg[2] == "ssl:updates" then
-                    handle_update_payload(msg[3])
-                elseif msg[1] == "pmessage" then
-                    local key = msg[4]
-                    if type(key) == "string" and key:find("^ssl:", 1, false) then
-                        handle_update_payload(key)
+            while not ngx.worker.exiting() do
+                local msg, read_err = red:read_reply()
+                if not msg then
+                    if read_err ~= "timeout" then
+                        ngx.log(ngx.ERR, "ssl_cert: read_reply failed: ", tostring(read_err))
+                        break
+                    end
+                elseif type(msg) == "table" then
+                    if msg[1] == "message" and msg[2] == "ssl:updates" then
+                        handle_update_payload(msg[3])
+                    elseif msg[1] == "pmessage" then
+                        local key = changed_ssl_key(msg)
+                        if key then
+                            handle_update_payload(key)
+                        end
                     end
                 end
+                if not leader.hold(SUB_LEADER, SUB_TTL) then
+                    break
+                end
             end
-        end
 
-        pcall(function()
-            pcall(red.unsubscribe, red, "ssl:updates")
-            pcall(red.punsubscribe, red, "__keyevent@0__:set")
-            pcall(red.punsubscribe, red, "__keyevent@0__:del")
-            pcall(red.quit, red)
             pcall(red.close, red)
-        end)
+        end
 
         if ngx.worker.exiting() then
             break
         end
         ngx.sleep(backoff)
-        backoff = math.min(backoff * 2, 30)
+        backoff = math.min(backoff * 2, 10)
         ::continue::
     end
 end
 
+function _M.start_subscriber(premature)
+    if premature or ngx.worker.exiting() then
+        return
+    end
+    subscribing = true
+    local ok, err = pcall(subscribe_loop)
+    subscribing = false
+    if not ok then
+        ngx.log(ngx.ERR, "ssl_cert: subscriber crashed: ", tostring(err))
+    end
+    require("resty.leader").release(SUB_LEADER)
+end
+
+--- Every worker ticks; the one that wins the lock runs the subscriber.
 function _M.start()
-    local ok, err = ngx.timer.at(0, _M.start_subscriber)
+    local leader = require "resty.leader"
+    local function tick(premature)
+        if premature or ngx.worker.exiting() then
+            if not subscribing then
+                leader.release(SUB_LEADER)
+            end
+            return
+        end
+        if not subscribing and leader.hold(SUB_LEADER, SUB_TTL) then
+            local ok, err = ngx.timer.at(0, _M.start_subscriber)
+            if not ok then
+                ngx.log(ngx.ERR, "ssl_cert: failed to start subscriber: ", tostring(err))
+                leader.release(SUB_LEADER)
+            else
+                subscribing = true
+            end
+        end
+        ngx.timer.at(SUB_TICK, tick)
+    end
+    local ok, err = ngx.timer.at(0, tick)
     if not ok then
         ngx.log(ngx.ERR, "ssl_cert: failed to start subscriber: ", tostring(err))
     end

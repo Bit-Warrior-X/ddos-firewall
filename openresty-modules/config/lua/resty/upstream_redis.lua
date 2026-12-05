@@ -16,8 +16,6 @@ local log    = ngx.log
 local ERR    = ngx.ERR
 local WARN   = ngx.WARN
 local INFO   = ngx.INFO
-local timer  = ngx.timer.at
-local worker = ngx.worker
 local shd    = ngx.shared
 
 local _M = { _VERSION = "2.0.0" }
@@ -160,17 +158,7 @@ local function compile_routes(routes)
     return any and out or nil
 end
 
--- Returns compiled routes, or nil when the site has none (key absent / empty).
-local function load_routes_from_redis(site_id)
-    local red, err = get_redis()
-    if not red then return nil, err end
-    local raw, rerr = red:get("originroutes:" .. tostring(site_id))
-    if rerr then
-        red:close()
-        site_resolver.mark_redis_down(rerr)
-        return nil, rerr
-    end
-    red:set_keepalive(10000, 100)
+local function decode_routes(site_id, raw)
     if not raw or raw == ngx.null or raw == "" then
         return nil, nil
     end
@@ -182,10 +170,37 @@ local function load_routes_from_redis(site_id)
     return compile_routes(routes), nil
 end
 
+-- Returns (compiled routes or nil when the site has none, err, raw).
+local function load_routes_from_redis(site_id)
+    local red, err = get_redis()
+    if not red then return nil, err end
+    local raw, rerr = red:get("originroutes:" .. tostring(site_id))
+    if rerr then
+        red:close()
+        site_resolver.mark_redis_down(rerr)
+        return nil, rerr
+    end
+    red:set_keepalive(10000, 100)
+    local routes, derr = decode_routes(site_id, raw)
+    return routes, derr, raw
+end
+
+local function raw_hash(raw)
+    if not raw or raw == ngx.null then
+        raw = ""
+    end
+    return ngx.md5(raw)
+end
+
 -- Version is a shared counter (not ngx.time) so two publishes in the same
--- second still invalidate other workers' L1.
-local function publish_routes(dict, site_id, routes)
+-- second still invalidate other workers' L1. With `hash` (md5 of the raw Redis
+-- value) an unchanged value keeps its version, so workers keep their L1.
+local function publish_routes(dict, site_id, routes, hash)
     local sid = tostring(site_id)
+    local cur = dict:get("routes_updated:" .. sid)
+    if hash and cur and dict:get("routes_raw:" .. sid) == hash then
+        return cur
+    end
     if routes then
         dict:set("routes:" .. sid, cjson.encode(routes), 0)
     else
@@ -193,18 +208,22 @@ local function publish_routes(dict, site_id, routes)
     end
     local version = dict:incr("routes_gen", 1, 0) or ngx.now()
     dict:set("routes_updated:" .. sid, version, 0)
+    if hash then
+        dict:set("routes_raw:" .. sid, hash, 0)
+    end
     l1_routes[sid] = { routes = routes or false, version = version }
     return version
 end
 
-local function publish_list(dict, site_id, list, version)
+local function publish_list(dict, site_id, list)
     if not dict or not list or #list == 0 then
         return false
     end
     local sid = tostring(site_id)
+    local version = dict:incr("list_gen", 1, 0) or ngx.now()
     dict:set("list:" .. sid, cjson.encode(list), 0)
-    dict:set("updated:" .. sid, version or ngx.time(), 0)
-    l1[sid] = { list = list, version = version or ngx.time() }
+    dict:set("updated:" .. sid, version, 0)
+    l1[sid] = { list = list, version = version }
     return true
 end
 
@@ -219,51 +238,103 @@ local function expand_by_weight(list)
     return expanded
 end
 
+local MGET_SITES = 100
+
+-- One MGET round trip per MGET_SITES sites: { [sid] = { routes_raw, list_raw } }.
+local function fetch_all(sids)
+    local red, err = get_redis()
+    if not red then
+        return nil, err
+    end
+    local out = {}
+    for i = 1, #sids, MGET_SITES do
+        local keys = {}
+        local last = math.min(i + MGET_SITES - 1, #sids)
+        for j = i, last do
+            keys[#keys + 1] = "originroutes:" .. sids[j]
+            keys[#keys + 1] = "upstreamservers:" .. sids[j]
+        end
+        local vals, merr = red:mget(unpack(keys))
+        if not vals or merr then
+            red:close()
+            site_resolver.mark_redis_down(merr)
+            return nil, merr or "mget_failed"
+        end
+        for j = i, last do
+            local k = (j - i) * 2
+            out[sids[j]] = { vals[k + 1], vals[k + 2] }
+        end
+    end
+    red:set_keepalive(10000, 100)
+    return out
+end
+
+-- Runs in one worker (resty.leader). Shared versions move only when the raw
+-- Redis value of a site changed, so other workers' L1 stays valid otherwise.
 local function refresh_shm()
     local dict = shd[SHM_NAME]
     if not dict then return end
 
-    local site_domains = site_resolver.list_site_domains()
-    local version = ngx.time()
-    local site_ids = {}
+    local sids = {}
+    for site_id, _ in pairs(site_resolver.list_site_domains()) do
+        sids[#sids + 1] = tostring(site_id)
+    end
 
-    for site_id, _ in pairs(site_domains) do
-        local routes, route_err = load_routes_from_redis(site_id)
-        if route_err then
-            -- Keep last-known-good routes on transient Redis errors.
-            log(WARN, "upstream_redis: route load failed for site ", site_id, ": ", tostring(route_err))
-        else
-            publish_routes(dict, site_id, routes)
+    local raws, ferr = fetch_all(sids)
+    if not raws then
+        -- Keep last-known-good routes and upstreams on transient Redis errors.
+        log(WARN, "upstream_redis: refresh failed: ", tostring(ferr))
+        return
+    end
+
+    local site_ids = {}
+    for _, sid in ipairs(sids) do
+        local routes_raw, list_raw = raws[sid][1], raws[sid][2]
+
+        local rhash = raw_hash(routes_raw)
+        if dict:get("routes_raw:" .. sid) ~= rhash or not dict:get("routes_updated:" .. sid) then
+            local routes, route_err = decode_routes(sid, routes_raw)
+            if not route_err then
+                publish_routes(dict, sid, routes, rhash)
+            end
         end
 
-        local list, err = load_from_redis(site_id)
-        if err then
-            -- Keep last-known-good upstreams on transient Redis errors.
-            log(WARN, "upstream_redis: load failed for site ", site_id, ": ", tostring(err))
-            if dict:get("list:" .. tostring(site_id)) then
-                site_ids[#site_ids + 1] = tostring(site_id)
-            end
-        else
-            local expanded = expand_by_weight(list)
-            if #expanded > 0 then
-                publish_list(dict, site_id, expanded, version)
-                site_ids[#site_ids + 1] = tostring(site_id)
-            else
-                -- Keep last-known-good; only warn when we had nothing cached
-                -- (otherwise a transient empty read would spam every refresh).
-                local prev = dict:get("list:" .. tostring(site_id))
-                if prev and prev ~= "" and prev ~= "[]" then
-                    site_ids[#site_ids + 1] = tostring(site_id)
+        local lhash = raw_hash(list_raw)
+        if dict:get("list_raw:" .. sid) ~= lhash then
+            local list
+            if list_raw and list_raw ~= ngx.null and list_raw ~= "" then
+                local decoded, jerr = cjson.decode(list_raw)
+                if type(decoded) == "table" then
+                    list = expand_by_weight(normalize_list(decoded))
                 else
+                    log(WARN, "upstream_redis: invalid JSON for upstreamservers:", sid, " ", tostring(jerr))
+                end
+            else
+                list = {}
+            end
+            if list and #list > 0 then
+                publish_list(dict, sid, list)
+            elseif list then
+                -- Keep last-known-good; warn once per change when nothing is cached.
+                local prev = dict:get("list:" .. sid)
+                if not (prev and prev ~= "" and prev ~= "[]") then
                     log(WARN, "upstream_redis: empty upstream list for site ",
-                        site_id, " (no previous cache)")
+                        sid, " (no previous cache)")
                 end
             end
+            if list then
+                dict:set("list_raw:" .. sid, lhash, 0)
+            end
+        end
+
+        local prev = dict:get("list:" .. sid)
+        if prev and prev ~= "" and prev ~= "[]" then
+            site_ids[#site_ids + 1] = sid
         end
     end
 
     dict:set("sites", table.concat(site_ids, ","), 0)
-    dict:set("updated", version, 0)
+    dict:set("updated", ngx.time(), 0)
 end
 
 -- Returns (origin_url, site_has_routes). A routed site with no pool for this
@@ -275,11 +346,11 @@ local function route_backend(dict, site_id, sid)
         if not dict:add("routes_miss:" .. sid, true, 5) then
             return nil
         end
-        local routes, err = load_routes_from_redis(site_id)
+        local routes, err, raw = load_routes_from_redis(site_id)
         if err then
             return nil
         end
-        version = publish_routes(dict, site_id, routes)
+        version = publish_routes(dict, site_id, routes, raw_hash(raw))
     end
 
     local entry = l1_routes[sid]
@@ -342,7 +413,7 @@ function _M.get_backend(site_id)
             list = expand_by_weight(loaded or {})
             if #list > 0 then
                 dict:delete("lazy_miss:" .. sid)
-                publish_list(dict, site_id, list, ngx.time())
+                publish_list(dict, site_id, list)
             else
                 return DEFAULT_BACKEND
             end
@@ -372,13 +443,11 @@ function _M.get_backend(site_id)
     return "http://" .. host_port
 end
 
+_M.refresh = refresh_shm
+
+--- Poll Redis from one worker (resty.leader); every worker reads the dict.
 function _M.start_refresh()
-    local function run(premature)
-        if premature or worker.exiting() then return end
-        refresh_shm()
-        timer(REFRESH_SEC, run)
-    end
-    local ok, err = timer(0.5, run)
+    local ok, err = require("resty.leader").every("upstream_redis", REFRESH_SEC, refresh_shm, 0.5)
     if not ok then
         log(ERR, "upstream_redis: failed to start refresh timer: ", tostring(err))
     else

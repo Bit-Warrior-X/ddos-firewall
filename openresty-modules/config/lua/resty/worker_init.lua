@@ -38,6 +38,13 @@ function _M.run()
         end
     end)
 
+    -- Redis pollers below each run in one worker (resty.leader) and publish to
+    -- shared dicts; the domain map they all iterate is polled first.
+    local ok_sr, site_resolver = pcall(require, "resty.site_resolver")
+    if ok_sr and site_resolver and site_resolver.start_refresh then
+        site_resolver.start_refresh()
+    end
+
     local ok_ur, upstream_redis = pcall(require, "resty.upstream_redis")
     if ok_ur and upstream_redis and upstream_redis.start_refresh then
         upstream_redis.start_refresh()

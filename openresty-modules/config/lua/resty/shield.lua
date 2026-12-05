@@ -3,12 +3,20 @@
 --        ASN/nettype → sharing/user gates → MAC → streams → (smart scored in log).
 local ngx = ngx
 local cjson = require "cjson.safe"
-local bit = require "bit"
+local lrucache = require "resty.lrucache"
 local shield_config = require "resty.shield_config"
 local shield_xtream = require "resty.shield_xtream"
 local shield_decisions = require "resty.shield_decisions"
 local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
+local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
+if not ok_mm then
+    maxminddb = nil
+end
+local ok_l7g, l7_guard = pcall(require, "resty.l7_guard")
+if not ok_l7g then
+    l7_guard = nil
+end
 
 local _M = { _VERSION = "1.0.0" }
 
@@ -16,6 +24,11 @@ local SHM = "shield_cfg"
 local TRAP_RE = [[(?i)(?:/\.env(?:$|/)|/\.git(?:$|/)|/wp-login\.php|/wp-admin(?:$|/)|/xmlrpc\.php|/vendor/phpunit|/phpmyadmin|/adminer|\.php~|\.bak(?:$|\?)|/cgi-bin/|/actuator/)]]
 
 local SMART_LADDER = { 300, 900, 3600, 21600, 86400 } -- 5m 15m 1h 6h 24h
+
+-- Per-worker cache of per-IP geo facts (ASN, ISP and ISP-derived nettype).
+-- The mmdb is static for the life of a worker, so only the size bounds it.
+local IPINFO_TTL = 600
+local ipinfo_cache = lrucache.new(50000)
 
 local function dict()
     return ngx.shared[SHM]
@@ -33,48 +46,17 @@ local function ipv4_to_int(ip)
     return a * 16777216 + b * 65536 + c * 256 + d
 end
 
-local function cidr_contains(cidr, ip_int)
-    local net, prefix = cidr:match("^([%d%.]+)/(%d+)$")
-    if not net then
-        local exact = ipv4_to_int(cidr)
-        return exact and exact == ip_int
-    end
-    prefix = tonumber(prefix)
-    local net_int = ipv4_to_int(net)
-    if not net_int or not prefix or prefix < 0 or prefix > 32 then
+local function ip_in_feeds(ip)
+    local ranges, count = shield_config.feed_ranges()
+    -- Large lists are enforced via nft shield_feeds; skip the L7 check.
+    if count == 0 or count > 500 then
         return false
     end
-    if prefix == 0 then
-        return true
-    end
-    -- LuaJIT bit.lshift on 0xffffffff is awkward; build mask from prefix.
-    local mask
-    if prefix == 32 then
-        mask = 0xffffffff
-    else
-        mask = bit.band(bit.lshift(1, prefix) - 1, 0xffffffff)
-        mask = bit.lshift(mask, 32 - prefix)
-        mask = bit.band(mask, 0xffffffff)
-    end
-    return bit.band(ip_int, mask) == bit.band(net_int, mask)
-end
-
-local function ip_in_feeds(ip)
     local ip_int = ipv4_to_int(ip)
     if not ip_int then
         return false
     end
-    local cidrs = shield_config.feed_cidrs()
-    -- Large lists are enforced via nft shield_feeds; skip slow L7 scan.
-    if not cidrs or #cidrs == 0 or #cidrs > 500 then
-        return false
-    end
-    for i = 1, #cidrs do
-        if cidr_contains(cidrs[i], ip_int) then
-            return true
-        end
-    end
-    return false
+    return shield_config.ranges_contain(ranges, ip_int)
 end
 
 local function host_is_ip_literal(host)
@@ -102,13 +84,34 @@ local function normalize_asn(v)
     return n
 end
 
-local function lookup_asn(ip)
-    if ngx.ctx._shield_asn ~= nil then
-        return ngx.ctx._shield_asn
+--- Classify an ISP name: returns is_tor, class ("vpn" | "datacenter" | nil).
+local function isp_class(isp)
+    local low = (isp or ""):lower()
+    if low:find("tor", 1, true) then
+        return true, nil
     end
+    if low:find("vpn", 1, true) or low:find("proxy", 1, true) then
+        return false, "vpn"
+    end
+    if low:find("hosting", 1, true) or low:find("cloud", 1, true)
+        or low:find("data.?center") or low:find("colo", 1, true)
+        or low:find("amazon", 1, true) or low:find("google", 1, true)
+        or low:find("digitalocean", 1, true) or low:find("ovh", 1, true)
+        or low:find("hetzner", 1, true) or low:find("microsoft", 1, true) then
+        return false, "datacenter"
+    end
+    return false, nil
+end
+
+--- Cached per-IP facts: { asn = n|false, isp = string, isp_tor = bool, isp_class = str|false }.
+local function ipinfo(ip)
+    local info = ipinfo_cache:get(ip)
+    if info then
+        return info
+    end
+    local mm_ready = maxminddb and maxminddb.initted and maxminddb.initted()
     local asn
-    local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
-    if ok_mm and maxminddb and maxminddb.initted and maxminddb.initted() then
+    if mm_ready then
         local rec = maxminddb.lookup and maxminddb.lookup(ip)
         if type(rec) == "table" then
             local traits = rec.traits or rec
@@ -118,16 +121,32 @@ local function lookup_asn(ip)
         end
     end
     asn = normalize_asn(asn)
-    ngx.ctx._shield_asn = asn or 0
-    return asn
+    local isp = select(3, geo_lookup.get(ip)) or ""
+    local is_tor, cls = isp_class(isp)
+    info = {
+        asn = asn or false,
+        isp = isp,
+        isp_tor = is_tor,
+        isp_class = cls or false,
+    }
+    -- Do not pin "no data" while the mmdb is still loading.
+    if mm_ready then
+        ipinfo_cache:set(ip, info, IPINFO_TTL)
+    end
+    return info
+end
+
+local function lookup_asn(ip)
+    return ipinfo(ip).asn or nil
 end
 
 local function provider_label(ip)
-    local asn = lookup_asn(ip)
+    local info = ipinfo(ip)
+    local asn = info.asn
     if asn and asn > 0 then
         return "AS" .. tostring(asn)
     end
-    local _, _, isp = geo_lookup.get(ip)
+    local isp = info.isp
     if isp and isp ~= "-" and isp ~= "" then
         return isp
     end
@@ -135,9 +154,8 @@ local function provider_label(ip)
 end
 
 local function nettype_of(ip, asn)
-    local isp = select(3, geo_lookup.get(ip)) or ""
-    local low = isp:lower()
-    if low:find("tor", 1, true) then
+    local info = ipinfo(ip)
+    if info.isp_tor then
         return "tor"
     end
     local d = dict()
@@ -150,17 +168,7 @@ local function nettype_of(ip, asn)
     if asn and asn > 0 and d and d:get("dc_asn:" .. tostring(asn)) then
         return "datacenter"
     end
-    if low:find("vpn", 1, true) or low:find("proxy", 1, true) then
-        return "vpn"
-    end
-    if low:find("hosting", 1, true) or low:find("cloud", 1, true)
-        or low:find("data.?center") or low:find("colo", 1, true)
-        or low:find("amazon", 1, true) or low:find("google", 1, true)
-        or low:find("digitalocean", 1, true) or low:find("ovh", 1, true)
-        or low:find("hetzner", 1, true) or low:find("microsoft", 1, true) then
-        return "datacenter"
-    end
-    return nil
+    return info.isp_class or nil
 end
 
 local function add_ban(ip, ttl, reason, site_id)
@@ -444,6 +452,16 @@ local function mac_scan_check(site_id, ip, mac, settings)
     return false
 end
 
+--- Stream counter keys must survive cache_manager's ngx.exec (which drops
+--- ngx.ctx), so they travel in $shield_st_ip / $shield_st_user (declared with
+--- `set` in server_main_acl.conf). ngx.ctx is the fallback for configs that
+--- predate those variables.
+local function remember_stream_key(var, ctx_field, key)
+    if not pcall(function() ngx.var[var] = key end) then
+        ngx.ctx[ctx_field] = key
+    end
+end
+
 local function stream_limit_check(site_id, ip, username, settings)
     local d = dict()
     if not d then
@@ -458,11 +476,12 @@ local function stream_limit_check(site_id, ip, username, settings)
         if d:add(ik, 1, 120) then
             local ck = "st:ipc:" .. site_id .. ":" .. ip
             local n = d:incr(ck, 1, 0, 120) or 1
-            ngx.ctx._shield_stream_ip_key = ck
             if n > per_ip then
+                -- Undone here; must not be released again in the log phase.
                 d:incr(ck, -1, 0, 120)
                 return true, "ip"
             end
+            remember_stream_key("shield_st_ip", "_shield_stream_ip_key", ck)
         end
     end
     if username and per_user > 0 then
@@ -470,11 +489,12 @@ local function stream_limit_check(site_id, ip, username, settings)
         if d:add(uk, 1, 120) then
             local ck = "st:uc:" .. site_id .. ":" .. username
             local n = d:incr(ck, 1, 0, 120) or 1
-            ngx.ctx._shield_stream_user_key = ck
             if n > per_user then
+                -- Undone here; must not be released again in the log phase.
                 d:incr(ck, -1, 0, 120)
                 return true, "user"
             end
+            remember_stream_key("shield_st_user", "_shield_stream_user_key", ck)
         end
     end
     return false
@@ -516,11 +536,10 @@ end
 
 --- Apply attackMode onto l7guard:config attack_* flags (worker-local best effort).
 local function map_attack_mode(settings)
-    local mode = tostring(settings.attackMode or "auto"):lower()
-    local ok, l7_guard = pcall(require, "resty.l7_guard")
-    if not ok or not l7_guard or not l7_guard.get_config then
+    if not l7_guard or not l7_guard.get_config then
         return
     end
+    local mode = tostring(settings.attackMode or "auto"):lower()
     -- l7_guard polls Redis; we expose site threshold via ngx.ctx for l7_attack if needed
     ngx.ctx.shield_attack_mode = mode
     ngx.ctx.shield_attack_threshold_rpm = tonumber(settings.attackThresholdRpm) or 3000
@@ -644,11 +663,17 @@ function _M.run(site_id, opts)
         end
     end
 
-    -- ASN
-    local asn = lookup_asn(ip)
+    -- ASN / nettype: only resolve when a setting consumes it.
     local allow = settings.asnAllow or {}
     local deny = settings.asnDeny or {}
-    if type(allow) == "table" and #allow > 0 then
+    local has_allow = type(allow) == "table" and #allow > 0
+    local has_deny = type(deny) == "table" and next(deny) ~= nil
+    local want_ntype = settings.blockVpn or settings.blockTor or settings.blockDatacenter
+    local asn
+    if has_allow or has_deny or want_ntype then
+        asn = lookup_asn(ip)
+    end
+    if has_allow then
         local ok_asn = false
         for _, a in ipairs(allow) do
             if normalize_asn(a) == asn then
@@ -661,7 +686,7 @@ function _M.run(site_id, opts)
             return true
         end
     end
-    if type(deny) == "table" then
+    if has_deny then
         for _, a in ipairs(deny) do
             if normalize_asn(a) == asn then
                 refuse(site_id, "asn", 444, { detail = "asn denied AS" .. tostring(asn or 0) })
@@ -671,7 +696,7 @@ function _M.run(site_id, opts)
     end
 
     -- Nettype
-    local ntype = nettype_of(ip, asn)
+    local ntype = want_ntype and nettype_of(ip, asn) or nil
     if ntype == "vpn" and settings.blockVpn then
         refuse(site_id, "nettype", 444, { detail = "vpn" })
         return true
@@ -758,16 +783,24 @@ function _M.run(site_id, opts)
     return false
 end
 
+local function take_stream_key(var, ctx_field)
+    local ok, v = pcall(function() return ngx.var[var] end)
+    if ok and v and v ~= "" then
+        return v
+    end
+    return ngx.ctx[ctx_field]
+end
+
 function _M.log_stream_release()
     local d = dict()
     if not d then
         return
     end
-    local ik = ngx.ctx._shield_stream_ip_key
+    local ik = take_stream_key("shield_st_ip", "_shield_stream_ip_key")
     if ik then
         d:incr(ik, -1, 0, 120)
     end
-    local uk = ngx.ctx._shield_stream_user_key
+    local uk = take_stream_key("shield_st_user", "_shield_stream_user_key")
     if uk then
         d:incr(uk, -1, 0, 120)
     end

@@ -11,12 +11,23 @@ local _M = { _VERSION = "1.0.0" }
 local STREAM_PATH_RE = [[^/(live|movie|series|timeshift)/([^/]+)/([^/]+)/]]
 local API_PATH_RE = [[(?:^|/)(player_api\.php|get\.php|panel_api\.php|portal\.php|server/load\.php)(?:$|\?)]]
 
+--- Query args parsed once per request (username() and mac() both need them).
+local function uri_args()
+    local ctx = ngx.ctx
+    local args = ctx._shield_args
+    if args == nil then
+        args = ngx.req.get_uri_args() or false
+        ctx._shield_args = args
+    end
+    return args or nil
+end
+
 function _M.username()
     if ngx.ctx._shield_user ~= nil then
         return ngx.ctx._shield_user ~= "" and ngx.ctx._shield_user or nil
     end
 
-    local args = ngx.req.get_uri_args()
+    local args = uri_args()
     local u = args and (args.username or args.user)
     if type(u) == "table" then
         u = u[1]
@@ -62,7 +73,7 @@ function _M.mac()
     if ngx.ctx._shield_mac ~= nil then
         return ngx.ctx._shield_mac ~= "" and ngx.ctx._shield_mac or nil
     end
-    local args = ngx.req.get_uri_args()
+    local args = uri_args()
     local mac = args and (args.mac or args.MacAddress or args.macaddress)
     if type(mac) == "table" then
         mac = mac[1]

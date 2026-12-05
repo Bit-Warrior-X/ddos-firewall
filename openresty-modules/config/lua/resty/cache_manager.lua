@@ -7,7 +7,6 @@
 --   no Cache-Control header => caching_time).
 -- cache_mode force: ignore Cache-Control and always cache for caching_time seconds.
 
-local redis = require "resty.redis"
 local cjson = require "cjson.safe"
 local handle_slice = require "resty.handle_slice"
 local site_resolver = require "resty.site_resolver"
@@ -18,7 +17,6 @@ local _M = { _VERSION = "2.0.0" }
 -- Per-worker L1 cache: { [site_id] = { rules=..., version=... } }
 local l1 = {}
 
-local REDIS_SOCK  = "unix:/tmp/redis.sock"
 local SHM_NAME    = "cache_rules"
 local REFRESH_SEC = 5
 local SLICE_MB_BYTES = 1024 * 1024
@@ -40,13 +38,7 @@ local function log_debug(msg)
 end
 
 local function get_redis(timeout)
-    local red = redis:new()
-    red:set_timeout(timeout or 2000)
-    local ok, err = red:connect(REDIS_SOCK)
-    if not ok then
-        return nil, err
-    end
-    return red
+    return site_resolver.get_redis(timeout or 2000)
 end
 
 local function normalize_rule(item)
@@ -109,34 +101,15 @@ local function normalize_rule(item)
     }
 end
 
-local function load_from_redis(site_id)
-    if site_resolver.redis_down() then
-        return nil, "redis circuit open"
-    end
-    local red, err = get_redis()
-    if not red then
-        site_resolver.mark_redis_down(err)
-        return nil, err
-    end
-
-    local key = "cache:" .. tostring(site_id)
-    local raw, gerr = red:get(key)
-    -- A GET error is not "no rules": returning {} made the refresh overwrite
-    -- the site's good rules with an empty set.
-    if gerr then
-        red:close()
-        site_resolver.mark_redis_down(gerr)
-        return nil, gerr
-    end
-    red:set_keepalive(10000, 100)
-
+-- Decoded, normalized and priority-sorted rules for a raw cache:{site_id} value.
+local function parse_rules(site_id, raw)
     if not raw or raw == ngx.null or raw == "" then
         return {}
     end
 
     local list, jerr = cjson.decode(raw)
     if type(list) ~= "table" then
-        log_err("invalid JSON for " .. key .. ": " .. tostring(jerr))
+        log_err("invalid JSON for cache:" .. tostring(site_id) .. ": " .. tostring(jerr))
         return {}
     end
 
@@ -158,32 +131,105 @@ local function load_from_redis(site_id)
     return rules
 end
 
+local function load_from_redis(site_id)
+    if site_resolver.redis_down() then
+        return nil, "redis circuit open"
+    end
+    local red, err = get_redis()
+    if not red then
+        site_resolver.mark_redis_down(err)
+        return nil, err
+    end
+
+    local key = "cache:" .. tostring(site_id)
+    local raw, gerr = red:get(key)
+    -- A GET error is not "no rules": returning {} made the refresh overwrite
+    -- the site's good rules with an empty set.
+    if gerr then
+        red:close()
+        site_resolver.mark_redis_down(gerr)
+        return nil, gerr
+    end
+    red:set_keepalive(10000, 100)
+
+    return parse_rules(site_id, raw), nil, raw
+end
+
+local function raw_hash(raw)
+    if not raw or raw == ngx.null then
+        raw = ""
+    end
+    return ngx.md5(raw)
+end
+
+-- Versions come from a shared counter: two publishes in one second must still
+-- invalidate other workers' L1.
+local function publish(dict, sid, rules, hash)
+    local version = dict:incr("rules_gen", 1, 0) or ngx.now()
+    dict:set("rules:" .. sid, cjson.encode(rules), 0)
+    dict:set("updated:" .. sid, version, 0)
+    if hash then
+        dict:set("raw:" .. sid, hash, 0)
+    end
+    l1[sid] = { rules = rules, version = version }
+end
+
+local MGET_BATCH = 200
+
+-- Runs in one worker (resty.leader). A site's version moves only when its raw
+-- cache:{site_id} value changed, so other workers keep their decoded L1.
 local function refresh_shm()
     local dict = ngx.shared[SHM_NAME]
     if not dict then
         return
     end
 
-    local site_domains = site_resolver.list_site_domains()
-    local now = ngx.time()
-    local site_ids = {}
+    local sids = {}
+    for site_id, _ in pairs(site_resolver.list_site_domains()) do
+        sids[#sids + 1] = tostring(site_id)
+    end
+    if site_resolver.redis_down() then
+        return
+    end
+    local red, err = get_redis()
+    if not red then
+        site_resolver.mark_redis_down(err)
+        ngx.log(ngx.WARN, "cache_manager: refresh failed: ", tostring(err))
+        return
+    end
 
-    for site_id, _ in pairs(site_domains) do
-        local rules, err = load_from_redis(site_id)
-        if err then
-            ngx.log(ngx.WARN, "cache_manager: load failed for site ", site_id, ": ", tostring(err))
-        else
-            local sid = tostring(site_id)
-            dict:set("rules:" .. sid, cjson.encode(rules), 0)
-            dict:set("updated:" .. sid, now, 0)
-            l1[sid] = { rules = rules, version = now }
-            site_ids[#site_ids + 1] = sid
+    local raws = {}
+    for i = 1, #sids, MGET_BATCH do
+        local keys = {}
+        for j = i, math.min(i + MGET_BATCH - 1, #sids) do
+            keys[#keys + 1] = "cache:" .. sids[j]
+        end
+        local vals, merr = red:mget(unpack(keys))
+        if not vals or merr then
+            -- Not "no rules": keep every site's last-known-good rules.
+            red:close()
+            site_resolver.mark_redis_down(merr)
+            ngx.log(ngx.WARN, "cache_manager: refresh mget failed: ", tostring(merr))
+            return
+        end
+        for k = 1, #keys do
+            raws[sids[i + k - 1]] = vals[k]
+        end
+    end
+    red:set_keepalive(10000, 100)
+
+    for _, sid in ipairs(sids) do
+        local raw = raws[sid]
+        local hash = raw_hash(raw)
+        if dict:get("raw:" .. sid) ~= hash or not dict:get("updated:" .. sid) then
+            local rules = parse_rules(sid, raw)
+            publish(dict, sid, rules, hash)
             log_debug("loaded " .. tostring(#rules) .. " cache rule(s) for site " .. sid)
         end
     end
 
-    dict:set("sites", table.concat(site_ids, ","), 0)
-    dict:set("updated", now, 0)
+    dict:set("sites", table.concat(sids, ","), 0)
+    dict:set("updated", ngx.time(), 0)
 end
 
 -- Phases where cosockets (Redis) are allowed. get_active_rule() also runs from
@@ -230,14 +276,13 @@ local function get_rules(site_id)
         return (entry and entry.rules) or {}
     end
 
-    local loaded, err = load_from_redis(site_id)
+    local loaded, err, raw = load_from_redis(site_id)
     if loaded then
-        local now = ngx.time()
         if dict then
-            dict:set("rules:" .. sid, cjson.encode(loaded), 0)
-            dict:set("updated:" .. sid, now, 0)
+            publish(dict, sid, loaded, raw_hash(raw))
+        else
+            l1[sid] = { rules = loaded, version = 0 }
         end
-        l1[sid] = { rules = loaded, version = now }
         return loaded
     end
 
@@ -391,17 +436,12 @@ local function exec_cache_location(rule, use_slice)
     return ngx.exec("@proxy_cache_origin")
 end
 
-function _M.start_refresh()
-    local function run(premature)
-        if premature or ngx.worker.exiting() then
-            return
-        end
-        refresh_shm()
-        ngx.timer.at(REFRESH_SEC, run)
-    end
+_M.refresh = refresh_shm
 
-    -- Defer first Redis load: cosockets are not allowed in init_worker_by_lua.
-    local ok, err = ngx.timer.at(0, run)
+--- Poll Redis from one worker (resty.leader); every worker reads the dict.
+function _M.start_refresh()
+    -- Timer-driven: cosockets are not allowed in init_worker_by_lua.
+    local ok, err = require("resty.leader").every("cache_manager", REFRESH_SEC, refresh_shm, 0)
     if not ok then
         log_err("failed to start refresh timer: " .. tostring(err))
     else

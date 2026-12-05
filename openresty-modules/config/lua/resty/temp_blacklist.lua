@@ -6,6 +6,7 @@
 local redis = require "resty.redis"
 local cjson = require "cjson.safe"
 local site_resolver = require "resty.site_resolver"
+local lrucache = require "resty.lrucache"
 local ngx = ngx
 
 local _M = { _VERSION = "1.2.0" }
@@ -16,6 +17,11 @@ local CHANNEL_ADDED = "temporaryblacklist:added"
 local SYNC_INTERVAL = 30
 local SYNC_SCAN_COUNT = 1000
 local SYNC_MGET_BATCH = 200
+-- Decoded rule lists per worker, keyed by the raw shm string (an update
+-- writes a new string, so stale entries simply stop being hit).
+local RULES_CACHE_SIZE = 10000
+local RULES_CACHE_TTL = 60
+local rules_cache = lrucache.new(RULES_CACHE_SIZE)
 
 local function shm()
     return ngx.shared[SHM_NAME]
@@ -31,12 +37,83 @@ local function get_redis(timeout)
     return red
 end
 
-local function match_uri(uri, url_pat)
-    if not url_pat or url_pat == "" then
-        return false
+-- Escaped characters acl_access.literal_path_pattern emits (PCRE treats a
+-- backslash before any non-alphanumeric as a literal).
+local LITERAL_ESCAPED = {}
+for ch in ("^$()%.[]*+-?{}|\\"):gmatch(".") do
+    LITERAL_ESCAPED[ch] = true
+end
+local REGEX_META = {}
+for ch in ("^$()%.[]*+?{}|\\"):gmatch(".") do
+    REGEX_META[ch] = true
+end
+local LITERAL_SUFFIX = "(\\?|$)"
+
+--- "^<escaped path>(\?|$)" (acl_access auto blocks) -> plain path, else nil.
+local function literal_path(pat)
+    if pat:byte(1) ~= 94 or #pat < #LITERAL_SUFFIX + 1
+        or pat:sub(-#LITERAL_SUFFIX) ~= LITERAL_SUFFIX then
+        return nil
     end
-    local ok, matched = pcall(ngx.re.find, uri, url_pat, "jo")
-    return ok and matched ~= nil
+    local body = pat:sub(2, -#LITERAL_SUFFIX - 1)
+    local out, i, n = {}, 1, #body
+    while i <= n do
+        local ch = body:sub(i, i)
+        if ch == "\\" then
+            local nx = body:sub(i + 1, i + 1)
+            if not LITERAL_ESCAPED[nx] then
+                return nil
+            end
+            out[#out + 1] = nx
+            i = i + 2
+        elseif REGEX_META[ch] then
+            return nil
+        else
+            out[#out + 1] = ch
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+--- Precompute how an entry's url pattern is matched.
+local function compile_url(url_pat)
+    if type(url_pat) ~= "string" or url_pat == "" then
+        return "none"
+    end
+    if url_pat == ".*" then
+        return "all"
+    end
+    if url_pat == "^/" then
+        return "slash"
+    end
+    local path = literal_path(url_pat)
+    if path then
+        return "lit", path
+    end
+    return "re"
+end
+
+local function match_item(uri, item)
+    local kind = item._mk
+    if kind == "all" then
+        return true
+    elseif kind == "slash" then
+        return uri:byte(1) == 47
+    elseif kind == "lit" then
+        local path = item._mp
+        local n = #path
+        if uri:sub(1, n) ~= path then
+            return false
+        end
+        local nx = uri:byte(n + 1)
+        return nx == nil or nx == 63
+    elseif kind == "re" then
+        -- No "o": per-IP patterns would fill the shared compiled-regex cache.
+        local ok, matched = pcall(ngx.re.find, uri, item.url, "j")
+        return ok and matched ~= nil
+    end
+    return false
 end
 
 local function entry_applies_to_site(item, site_id)
@@ -71,7 +148,7 @@ local function rules_match(rules, uri, site_id)
             local left = remaining_ttl(item, now)
             if (left == nil or left > 0)
                 and entry_applies_to_site(item, site_id)
-                and match_uri(uri, item.url) then
+                and match_item(uri, item) then
                 return true
             end
         end
@@ -183,7 +260,19 @@ function _M.check(ip, uri)
         return false
     end
 
-    local rules = cjson.decode(cached)
+    local rules = rules_cache:get(cached)
+    if not rules then
+        rules = cjson.decode(cached)
+        if type(rules) ~= "table" then
+            return false
+        end
+        for _, item in ipairs(rules) do
+            if type(item) == "table" then
+                item._mk, item._mp = compile_url(item.url)
+            end
+        end
+        rules_cache:set(cached, rules, RULES_CACHE_TTL)
+    end
     return rules_match(rules, uri or "", site_resolver.lookup_site_id())
 end
 

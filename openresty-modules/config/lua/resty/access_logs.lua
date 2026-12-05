@@ -36,19 +36,61 @@ local function file_path(hour)
     return LOG_DIR .. "/" .. FILE_PREFIX .. hour .. FILE_SUFFIX
 end
 
+-- Directory listing / mkdir via libc: io.popen / os.execute fork a shell and
+-- block this worker's event loop until it exits.
+local ffi = require "ffi"
+local C = ffi.C
+pcall(ffi.cdef, [[
+    typedef struct athens_dir ATHENS_DIR;
+    ATHENS_DIR *opendir(const char *name);
+    int closedir(ATHENS_DIR *dirp);
+    int mkdir(const char *pathname, unsigned int mode);
+]])
+-- glibc x86_64/aarch64 struct dirent: d_ino, d_off, d_reclen, d_type, d_name[256].
+pcall(ffi.cdef, [[
+    struct athens_dirent {
+        uint64_t d_ino;
+        int64_t  d_off;
+        unsigned short d_reclen;
+        unsigned char  d_type;
+        char d_name[256];
+    };
+    struct athens_dirent *readdir(ATHENS_DIR *dirp);
+]])
+
+local function list_dir(dir)
+    local names = {}
+    local d = C.opendir(dir)
+    if d == nil then
+        return names
+    end
+    while true do
+        local ent = C.readdir(d)
+        if ent == nil then
+            break
+        end
+        names[#names + 1] = ffi.string(ent.d_name)
+    end
+    C.closedir(d)
+    return names
+end
+
+local function mkdir_p(path)
+    local cur = ""
+    for part in path:gmatch("[^/]+") do
+        cur = cur .. "/" .. part
+        C.mkdir(cur, tonumber("755", 8)) -- EEXIST is fine
+    end
+end
+
 local function list_hours()
     local hours = {}
-    local p = io.popen("ls -1 " .. LOG_DIR .. " 2>/dev/null")
-    if not p then
-        return hours
-    end
-    for name in p:lines() do
+    for _, name in ipairs(list_dir(LOG_DIR)) do
         local hour = name:match(FILE_PATTERN)
         if hour then
             hours[#hours + 1] = hour
         end
     end
-    p:close()
     table.sort(hours)
     return hours
 end
@@ -90,7 +132,7 @@ local function maintenance(premature)
     if premature then
         return
     end
-    os.execute("mkdir -p " .. LOG_DIR)
+    mkdir_p(LOG_DIR)
 
     local cutoff = hour_name(ngx.time() - DELETE_AFTER_SECONDS)
     for _, hour in ipairs(list_hours()) do
@@ -106,13 +148,9 @@ local function maintenance(premature)
     end
 end
 
---- Worker 0 creates the log dir and prunes files past retention.
+--- One worker (resty.leader) creates the log dir and prunes files past retention.
 function _M.start()
-    if ngx.worker.id() ~= 0 then
-        return
-    end
-    ngx.timer.at(0, maintenance)
-    local ok, err = ngx.timer.every(MAINTENANCE_PERIOD, maintenance)
+    local ok, err = require("resty.leader").every("access_logs", MAINTENANCE_PERIOD, maintenance, 0)
     if not ok then
         ngx.log(ngx.ERR, "access_logs: failed to start maintenance timer: ", tostring(err))
     end
