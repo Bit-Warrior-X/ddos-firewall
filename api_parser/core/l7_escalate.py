@@ -10,6 +10,7 @@ import ipaddress
 import os
 import socket
 import subprocess
+import time
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
 import config
@@ -22,6 +23,26 @@ NFT_SET = getattr(config, "L7_NFT_SET", "l7_block")
 NFT_FAMILY = "inet"
 REASON_DEFAULT = "l7-guard"
 BACKEND_REDIS_KEY = "l7guard:backend"
+
+# ensure_nft_table() costs 3-4 nft processes and the Athens flusher posts up
+# to 5 batches/s during an attack. After a successful ensure, batches within
+# this many seconds only run `nft add element` (a failure re-ensures and
+# retries once). Re-verified every TTL so an external chain flush still
+# self-heals. <= 0: ensure before every batch (old behaviour).
+NFT_ENSURE_TTL = float(getattr(config, "L7_NFT_ENSURE_TTL", 10) or 0)
+_nft_ready_at = 0.0  # time.monotonic() of the last successful ensure; 0 = unknown
+
+
+def invalidate_nft_ready() -> None:
+    """Force the next escalation to re-check table/set/chain/rule."""
+    global _nft_ready_at
+    _nft_ready_at = 0.0
+
+
+def _nft_ready() -> bool:
+    if NFT_ENSURE_TTL <= 0 or not _nft_ready_at:
+        return False
+    return (time.monotonic() - _nft_ready_at) < NFT_ENSURE_TTL
 
 
 def current_backend() -> str:
@@ -83,6 +104,7 @@ def _nft(*args: str) -> Tuple[bool, str]:
 
 def ensure_nft_table() -> Tuple[bool, str]:
     """Create inet table/set/input drop rule for L7-only escalate (idempotent)."""
+    global _nft_ready_at
     ok, err = _nft("list", "table", NFT_FAMILY, NFT_TABLE)
     if not ok:
         ok, err = _nft("add", "table", NFT_FAMILY, NFT_TABLE)
@@ -149,11 +171,13 @@ def ensure_nft_table() -> Tuple[bool, str]:
         )
         if not ok:
             return False, f"add rule: {err}"
+    _nft_ready_at = time.monotonic()
     return True, "ok"
 
 
 def teardown_nft_table() -> Tuple[bool, str]:
     """Remove the L7 nft table when L7 is not licensed or unified uses Sparta."""
+    invalidate_nft_ready()
     ok, err = _nft("list", "table", NFT_FAMILY, NFT_TABLE)
     if not ok:
         return True, "absent"
@@ -197,22 +221,23 @@ def _sparta_add_block_ips(ips: Sequence[str], ttl: int, reason: str) -> Tuple[bo
 
 
 def _nft_add_elements(ips: Sequence[str], ttl: int) -> Tuple[bool, str]:
-    ok, err = ensure_nft_table()
-    if not ok:
-        return False, err
+    cached = _nft_ready()
+    if not cached:
+        ok, err = ensure_nft_table()
+        if not ok:
+            return False, err
     secs = max(1, int(ttl))
     # One element command is enough; batch for speed.
     elems = ", ".join(f"{ip} timeout {secs}s" for ip in ips)
-    ok, err = _nft(
-        "add",
-        "element",
-        NFT_FAMILY,
-        NFT_TABLE,
-        NFT_SET,
-        "{",
-        elems,
-        "}",
-    )
+    add_args = ("add", "element", NFT_FAMILY, NFT_TABLE, NFT_SET, "{", elems, "}")
+    ok, err = _nft(*add_args)
+    if not ok and cached:
+        # Table/set may have been removed since the last ensure: rebuild, retry.
+        invalidate_nft_ready()
+        ok, err = ensure_nft_table()
+        if not ok:
+            return False, err
+        ok, err = _nft(*add_args)
     if not ok:
         return False, err
     return True, f"added:{len(ips)}"

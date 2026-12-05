@@ -1254,7 +1254,7 @@ class RedisClient:
     SCAN_COUNT = 1000
 
     @staticmethod
-    def _scan_keys(rcli, pattern: str) -> list:
+    def _scan_keys(rcli, pattern: Optional[str]) -> list:
         found = []
         cursor = "0"
         while True:
@@ -1374,42 +1374,54 @@ class RedisClient:
             return None
 
     @staticmethod
-    def get_all_temporaryblacklist() -> List[Dict]:
-        """SCAN temporaryblacklist:* and return parsed entry dicts."""
+    def _temporaryblacklist_page(rcli, keys: list, entries: List[Dict]) -> None:
+        """GET + TTL for one page of keys in one round trip; append parsed entries."""
+        if not keys:
+            return
+        pipe = rcli.pipeline(transaction=False)
+        for key in keys:
+            pipe.get(key)
+            pipe.ttl(key)
+        try:
+            replies = pipe.execute(raise_on_error=False)
+        except Exception:
+            replies = [None] * (2 * len(keys))
+        for i, key in enumerate(keys):
+            val, ttl = replies[2 * i], replies[2 * i + 1]
+            if isinstance(val, Exception):
+                val = None
+            parsed = RedisClient._parse_json_value(val)
+            if isinstance(parsed, dict):
+                entry = dict(parsed)
+                entry["_redis_key"] = key if isinstance(key, str) else str(key)
+                try:
+                    if isinstance(ttl, Exception):
+                        raise ttl
+                    entry["_ttl_remaining"] = int(ttl) if ttl is not None else -1
+                except Exception:
+                    entry["_ttl_remaining"] = -1
+                entries.append(entry)
+
+    @staticmethod
+    def get_all_temporaryblacklist(keys: Optional[list] = None) -> List[Dict]:
+        """SCAN temporaryblacklist:* and return parsed entry dicts.
+
+        `keys`: temporaryblacklist keys the caller already scanned (skips the SCAN).
+        """
         entries: List[Dict] = []
         try:
             rcli = RedisClient.get_client()
+            if keys is not None:
+                page = RedisClient.SCAN_COUNT
+                for i in range(0, len(keys), page):
+                    RedisClient._temporaryblacklist_page(rcli, keys[i:i + page], entries)
+                return entries
             cursor = "0"
             pattern = RedisClient.TEMPORARYBLACKLIST_PREFIX + "*"
             while True:
-                cursor, keys = rcli.scan(cursor=cursor, match=pattern,
-                                         count=RedisClient.SCAN_COUNT)
-                keys = keys or []
-                if keys:
-                    # One round trip per SCAN page: GET + TTL for every key.
-                    pipe = rcli.pipeline(transaction=False)
-                    for key in keys:
-                        pipe.get(key)
-                        pipe.ttl(key)
-                    try:
-                        replies = pipe.execute(raise_on_error=False)
-                    except Exception:
-                        replies = [None] * (2 * len(keys))
-                    for i, key in enumerate(keys):
-                        val, ttl = replies[2 * i], replies[2 * i + 1]
-                        if isinstance(val, Exception):
-                            val = None
-                        parsed = RedisClient._parse_json_value(val)
-                        if isinstance(parsed, dict):
-                            entry = dict(parsed)
-                            entry["_redis_key"] = key if isinstance(key, str) else str(key)
-                            try:
-                                if isinstance(ttl, Exception):
-                                    raise ttl
-                                entry["_ttl_remaining"] = int(ttl) if ttl is not None else -1
-                            except Exception:
-                                entry["_ttl_remaining"] = -1
-                            entries.append(entry)
+                cursor, page_keys = rcli.scan(cursor=cursor, match=pattern,
+                                              count=RedisClient.SCAN_COUNT)
+                RedisClient._temporaryblacklist_page(rcli, page_keys or [], entries)
                 if cursor == 0 or cursor == "0":
                     break
         except Exception:
@@ -1431,6 +1443,21 @@ class RedisClient:
         rcli = RedisClient.get_client()
         sites: Dict[str, Dict] = {}
 
+        # One SCAN pass grouped by "<prefix>:" instead of nine full keyspace
+        # walks (one per prefix). Falls back to per-pattern SCANs on error.
+        try:
+            by_prefix = {}
+            for key in RedisClient._scan_keys(rcli, None):
+                if isinstance(key, str) and ":" in key:
+                    by_prefix.setdefault(key.split(":", 1)[0], []).append(key)
+        except Exception:
+            by_prefix = None
+
+        def _keys(prefix: str, pattern: str) -> list:
+            if by_prefix is None:
+                return RedisClient._scan_keys(rcli, pattern)
+            return list(by_prefix.get(prefix) or [])
+
         def _site(sid: str) -> Dict:
             if sid not in sites:
                 sites[sid] = {
@@ -1446,7 +1473,7 @@ class RedisClient:
             return sites[sid]
 
         # domain:{host} -> site_id
-        domain_keys = RedisClient._scan_keys(rcli, "domain:*")
+        domain_keys = _keys("domain", "domain:*")
         for key, val in zip(domain_keys, RedisClient._mget_values(rcli, domain_keys)):
             try:
                 host = key.split(":", 1)[1] if isinstance(key, str) and ":" in key else ""
@@ -1463,7 +1490,7 @@ class RedisClient:
 
         # site:{id}:domain primary hostname
         site_keys = []
-        for key in RedisClient._scan_keys(rcli, "site:*:domain"):
+        for key in _keys("site", "site:*:domain"):
             parts = key.split(":") if isinstance(key, str) else []
             if len(parts) == 3 and parts[0] == "site" and parts[2] == "domain":
                 site_keys.append(key)
@@ -1474,7 +1501,7 @@ class RedisClient:
 
         # waf:{site_id}:{rule_type}
         # Filter on key shape before fetching so unrelated values are not read.
-        waf_keys = [k for k in RedisClient._scan_keys(rcli, "waf:*")
+        waf_keys = [k for k in _keys("waf", "waf:*")
                     if isinstance(k, str) and len(k.split(":")) >= 3]
         for key, val in zip(waf_keys, RedisClient._mget_values(rcli, waf_keys)):
             parts = key.split(":")
@@ -1491,7 +1518,7 @@ class RedisClient:
             ("compress", "compress"),
             ("ssl", "ssl"),
         ):
-            prefix_keys = [k for k in RedisClient._scan_keys(rcli, f"{prefix}:*")
+            prefix_keys = [k for k in _keys(prefix, f"{prefix}:*")
                            if isinstance(k, str) and len(k.split(":")) == 2]
             for key, val in zip(prefix_keys,
                                 RedisClient._mget_values(rcli, prefix_keys)):
@@ -1539,7 +1566,8 @@ class RedisClient:
 
         edge = {
             "listeningports": RedisClient.get_edge_listeningports_deduped(),
-            "temporaryblacklist": RedisClient.get_all_temporaryblacklist(),
+            "temporaryblacklist": RedisClient.get_all_temporaryblacklist(
+                None if by_prefix is None else _keys("temporaryblacklist", "")),
             "acl_rules": RedisClient.get_acl_rules(),
             "acl_apply_rules": RedisClient.get_acl_apply_rules(),
             "l7guard": RedisClient.get_l7guard_config(),

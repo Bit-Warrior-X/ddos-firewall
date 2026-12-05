@@ -166,6 +166,14 @@ def _apply_nft_cidrs(cidrs: List[str]) -> Tuple[bool, str]:
     )
     # Replace rules so we never stack duplicates; skip loopback.
     _nft("flush", "chain", NFT_FAMILY, NFT_TABLE, "input")
+    # The flush also removes the L7 escalate drop rule (same chain): make the
+    # next escalation re-check instead of trusting its cached ensure.
+    try:
+        from core import l7_escalate
+
+        l7_escalate.invalidate_nft_ready()
+    except Exception:
+        pass
     _nft(
         "add",
         "rule",
