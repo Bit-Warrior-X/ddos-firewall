@@ -18,13 +18,20 @@ _POOL = redis.ConnectionPool(
 )
 
 
+# One client object as well: redis.Redis() builds its response-callback table
+# on every construction (~0.4 ms, ~170 dict writes), which every get_client()
+# call paid. The client is thread-safe (each command checks a connection out
+# of the pool); pipelines and pubsub objects are still created per caller.
+_CLIENT = redis.Redis(connection_pool=_POOL)
+
+
 class RedisClient:
     """Manages Redis operations for ACL rules."""
 
     @staticmethod
     def get_client():
-        """Get a Redis client backed by the shared connection pool."""
-        return redis.Redis(connection_pool=_POOL)
+        """Shared Redis client backed by the shared connection pool."""
+        return _CLIENT
     
     @staticmethod
     def store_acl_rules(rules_data: List[Dict]) -> tuple:

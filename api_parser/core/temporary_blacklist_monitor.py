@@ -35,12 +35,21 @@ _dropped = 0
 _failed = 0
 
 
+# Per-worker pause after consecutive failures (panel down / refusing): without
+# it the workers spun through the whole queue with instantly failing POSTs.
+_BACKOFF_BASE = 0.2
+_BACKOFF_MAX = 10.0
+
+
 def _notify_worker():
     global _failed
+    streak = 0
     while True:
         item = _notify_queue.get()
+        ok = False
         try:
-            if not APIClient.notify_temporary_blacklist_added(item):
+            ok = bool(APIClient.notify_temporary_blacklist_added(item))
+            if not ok:
                 _failed += 1
                 if _failed % 100 == 1:
                     print(f"[TEMP_BL_MONITOR] backend notify failed (failures={_failed}) "
@@ -49,6 +58,11 @@ def _notify_worker():
             print(f"[TEMP_BL_MONITOR] notify error for ip={item.get('ip', '')}: {exc}", flush=True)
         finally:
             _notify_queue.task_done()
+        if ok:
+            streak = 0
+        else:
+            streak += 1
+            time.sleep(min(_BACKOFF_MAX, _BACKOFF_BASE * (2 ** min(streak - 1, 6))))
 
 
 def _enqueue(item: dict) -> None:

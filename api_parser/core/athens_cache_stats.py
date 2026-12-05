@@ -22,6 +22,9 @@ def _session() -> requests.Session:
     session = getattr(_tls, "session", None)
     if session is None:
         session = _tls.session = requests.Session()
+        # Athens is on localhost: skip the per-request proxy-env and ~/.netrc
+        # lookups (requests parses ~/.netrc with shlex on every call).
+        session.trust_env = False
     return session
 
 

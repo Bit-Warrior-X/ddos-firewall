@@ -45,7 +45,10 @@ REQUEST_TIMEOUT = float(getattr(config, "ATHENS_STATS_TIMEOUT", 5))
 RETRY_MAX_DELAY = 600
 RETRY_GIVE_UP_DAYS = 7
 STALE_ACTIVE_SECONDS = 300
-SPARTA_SOCK = getattr(config, "SPARTA_UNIX_SOCK", "/tmp/ebpf_fw.sock")
+# config defines SPARTA_CONTROL_SOCK (used by every other module); the old
+# SPARTA_UNIX_SOCK name is still honoured when set.
+SPARTA_SOCK = getattr(config, "SPARTA_UNIX_SOCK", None) or getattr(
+    config, "SPARTA_CONTROL_SOCK", "/tmp/ebpf_fw.sock")
 SPARTA_CHUNK = 3000
 XDP_TOP_N = 50
 
@@ -164,6 +167,8 @@ def _session() -> requests.Session:
     session = getattr(_tls, "session", None)
     if session is None:
         session = _tls.session = requests.Session()
+        # Localhost Athens: no proxy-env / ~/.netrc lookup per request.
+        session.trust_env = False
     return session
 
 

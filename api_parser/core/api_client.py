@@ -2,6 +2,7 @@
 """External API client for blocklist/whitelist operations."""
 import socket
 import threading
+import time
 from typing import Any, Dict, Optional
 
 import requests
@@ -19,6 +20,11 @@ if getattr(config, "PANEL_TLS_VERIFY", True) is False:
 if getattr(config, "FORCE_IPV4", True):
     urllib3_connection.allowed_gai_family = lambda: socket.AF_INET  # type: ignore[assignment]
 
+
+_temp_bl_notify_failures = 0
+_POST_FAIL_LOG_SEC = 30.0
+_post_fail = {"count": 0, "logged_at": -_POST_FAIL_LOG_SEC}
+_post_fail_lock = threading.Lock()
 
 # One Session per thread: the FIFO, notify and sync workers post concurrently
 # and requests.Session is not thread-safe.
@@ -95,6 +101,7 @@ class APIClient:
     @staticmethod
     def notify_temporary_blacklist_added(item: Dict[str, Any]) -> bool:
         """Notify backend that a new temporary blacklist entry was added."""
+        global _temp_bl_notify_failures
         token = get_token()
         payload = dict(item)
         if token:
@@ -109,10 +116,15 @@ class APIClient:
             response.raise_for_status()
             return True
         except requests.exceptions.RequestException as e:
-            print(
-                "[TEMP_BL_NOTIFY] backend request failed for ip=%s error=%s"
-                % (payload.get("ip", ""), str(e))
-            )
+            # Called once per blocked IP (thousands per minute in an attack);
+            # while the panel is down, log the 1st and every 100th failure only.
+            _temp_bl_notify_failures += 1
+            if _temp_bl_notify_failures % 100 == 1:
+                print(
+                    "[TEMP_BL_NOTIFY] backend request failed for ip=%s error=%s (failures=%d)"
+                    % (payload.get("ip", ""), str(e), _temp_bl_notify_failures),
+                    flush=True,
+                )
             return False
 
     @staticmethod
@@ -179,11 +191,24 @@ class APIClient:
             status = getattr(resp, "status_code", None) if resp is not None else None
             if resp is not None and getattr(resp, "text", None):
                 resp_body = resp.text.replace("\n", " ")[:300]
-            print(
-                f"[{log_tag}] POST {url} failed: {e}"
-                + (f" body={resp_body}" if resp_body else ""),
-                flush=True,
-            )
+            # One call per shield event: a panel that rejects them all would
+            # otherwise get a log line per event. At most one line per
+            # _POST_FAIL_LOG_SEC, with the number of failures since.
+            now = time.monotonic()
+            with _post_fail_lock:
+                _post_fail["count"] += 1
+                emit = now - _post_fail["logged_at"] >= _POST_FAIL_LOG_SEC
+                if emit:
+                    count = _post_fail["count"]
+                    _post_fail["count"] = 0
+                    _post_fail["logged_at"] = now
+            if emit:
+                print(
+                    f"[{log_tag}] POST {url} failed: {e}"
+                    + (f" body={resp_body}" if resp_body else "")
+                    + (f" (failures since last log: {count})" if count > 1 else ""),
+                    flush=True,
+                )
             return False, status
 
     @staticmethod

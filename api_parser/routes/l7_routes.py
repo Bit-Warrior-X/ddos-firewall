@@ -1419,40 +1419,46 @@ _COMPRESS_MIME_TYPES = {
         "application/javascript",
         "application/ecmascript",
         "text/javascript",
+        "application/x-javascript",
     ),
+    # Only uncompressed formats: audio/3gpp (AMR/AAC) and font/woff, font/woff2
+    # (zlib / brotli inside) are already compressed, so gzip burns CPU for ~0%.
     "audio": (
         "audio/wav",
         "audio/midi",
         "audio/vnd.wave",
         "audio/wave",
-        "audio/3gpp",
     ),
     "font": (
         "application/x-font-ttf",
         "application/x-font-otf",
+        "font/ttf",
         "font/otf",
-        "font/woff",
-        "font/woff2",
     ),
+    # Text-like / uncompressed document formats only. Left out on purpose
+    # because they are already compressed (zip, deflate streams or opaque
+    # binaries): application/pdf, application/java-archive,
+    # application/octet-stream, application/x-msdownload,
+    # application/vnd.debian.binary-package, application/x-rpm and the OOXML
+    # .docx/.xlsx/.pptx types (zip containers).
     "applications": (
-        "application/pdf",
-        "application/java-archive",
-        "application/octet-stream",
-        "application/x-msdownload",
-        "application/vnd.debian.binary-package",
+        "text/plain",
+        "text/csv",
+        "text/xml",
+        "application/json",
+        "application/ld+json",
+        "application/manifest+json",
+        "application/rss+xml",
+        "application/atom+xml",
+        "image/svg+xml",
+        "application/wasm",
+        "application/rtf",
+        "application/postscript",
         "application/mac-binhex40",
         "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/vnd.ms-excel",
         "application/vnd.ms-powerpoint",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "application/postscript",
-        "application/rtf",
         "application/vnd.ms-fontobject",
-        "application/x-rpm",
-        "text/plain",
-        "application/json",
     ),
 }
 _COMPRESS_KEYS = ("css", "html", "js", "audio", "font", "applications")

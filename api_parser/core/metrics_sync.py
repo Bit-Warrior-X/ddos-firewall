@@ -133,18 +133,38 @@ def _parse_sparta_cli(result: Dict[str, str]) -> Tuple[bool, str]:
     return True, result.get("message") or ""
 
 
-def _sparta_timestamps() -> Tuple[bool, Any]:
+def _stamps_after(msg: str, after: int) -> List[int]:
+    """Sorted unique timestamps > `after` from a TRAFFIC_TIMESTAMPS reply.
+
+    Sparta lists its whole per-second ring (86400 entries, ~950 KB) oldest
+    first. Parsing all of it every minute cost ~0.1 s of CPU for the handful
+    of new seconds, so only the tail is parsed: the window grows from the end
+    until it reaches a timestamp <= `after` (or the start of the reply).
+    """
+    text = msg.replace("\n", ",")
+    size = 4096 if after > 0 else len(text)
+    while True:
+        start = max(0, len(text) - size)
+        toks = text[start:].split(",")
+        if start > 0:
+            toks = toks[1:]  # may be cut in the middle
+        vals: List[int] = []
+        for tok in toks:
+            tok = tok.strip()
+            if tok.isdigit():
+                vals.append(int(tok))
+        if start == 0 or (vals and vals[0] <= after):
+            break
+        size *= 4
+    return sorted({v for v in vals if v > after})
+
+
+def _sparta_timestamps(after: int = 0) -> Tuple[bool, Any]:
     parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS"])
     ok, msg = _parse_sparta_cli(parsed)
     if not ok:
         return False, msg
-    stamps: List[int] = []
-    for tok in msg.replace("\n", ",").split(","):
-        tok = tok.strip()
-        if tok.isdigit():
-            stamps.append(int(tok))
-    stamps = sorted(set(stamps))
-    return True, stamps
+    return True, _stamps_after(msg, after)
 
 
 def _sparta_stats_raw(timestamp: int) -> Tuple[bool, Any]:
@@ -359,7 +379,12 @@ def _bucket_limit(last: int) -> int:
 def _collect_l4(items: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
     """Aggregate Sparta per-second rates into closed 60s minutes; push as l4_attack_stats."""
     pending: List[Tuple[str, str, int]] = []
-    ok, stamps_or_err = _sparta_timestamps()
+    last = max(
+        _last_ts("sparta", L4_ENDPOINT),
+        _last_ts("sparta", "l4_traffic_stats"),
+    )
+    # Only stamps after the cursor are used below; parse just those.
+    ok, stamps_or_err = _sparta_timestamps(after=last)
     if not ok:
         return pending
     stamps = stamps_or_err if isinstance(stamps_or_err, list) else []

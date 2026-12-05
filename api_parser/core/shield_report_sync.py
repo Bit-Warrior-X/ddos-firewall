@@ -59,6 +59,26 @@ def _note_skipped(payload: Dict[str, Any]) -> None:
         _last_skip_log = now
 
 
+_dropped = 0
+_last_drop_log = 0.0
+
+
+def _note_dropped(kind: str, status) -> None:
+    """Log rejected (not requeued) reports at most once per _SKIP_LOG_INTERVAL;
+    a panel rejecting every event used to get one line per event."""
+    global _dropped, _last_drop_log
+    _dropped += 1
+    now = time.time()
+    if now - _last_drop_log >= _SKIP_LOG_INTERVAL:
+        print(
+            f"[SHIELD] dropped {_dropped} report(s) rejected by the panel "
+            f"(not requeued; last kind={kind} HTTP {status})",
+            flush=True,
+        )
+        _dropped = 0
+        _last_drop_log = now
+
+
 _lpop_count_supported = None  # Redis >= 6.2: LPOP key count
 
 
@@ -132,10 +152,7 @@ def _flush_once(batch_max: int) -> tuple:
             sent += 1
             continue
         if status in _DROP_HTTP:
-            print(
-                f"[SHIELD] dropping kind={kind} after HTTP {status} (not requeued)",
-                flush=True,
-            )
+            _note_dropped(kind, status)
             continue
         _requeue_front(rcli, batch[idx:])
         time.sleep(1.0)

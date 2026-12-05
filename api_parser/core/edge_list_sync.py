@@ -202,8 +202,28 @@ def build_edge_list_payload(token: str) -> Dict[str, Any]:
     return build_edge_configure_payload(token)
 
 
+def _without_ttl_remaining(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Payload view without temporaryblacklist[*]._ttl_remaining.
+
+    The remaining TTL counts down between snapshots, so with any temporary
+    blacklist entry the digest changed every tick and the unchanged-snapshot
+    skip never applied. Entries appearing or expiring still change the digest.
+    """
+    l7 = payload.get("l7")
+    edge = l7.get("edge") if isinstance(l7, dict) else None
+    entries = edge.get("temporaryblacklist") if isinstance(edge, dict) else None
+    if not entries:
+        return payload
+    stripped = [
+        {k: v for k, v in e.items() if k != "_ttl_remaining"} if isinstance(e, dict) else e
+        for e in entries
+    ]
+    return {**payload, "l7": {**l7, "edge": {**edge, "temporaryblacklist": stripped}}}
+
+
 def _payload_digest(payload: Dict[str, Any]) -> str:
-    stable = {k: v for k, v in payload.items() if k not in _VOLATILE_KEYS}
+    stable = {k: v for k, v in _without_ttl_remaining(payload).items()
+              if k not in _VOLATILE_KEYS}
     blob = json.dumps(stable, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
