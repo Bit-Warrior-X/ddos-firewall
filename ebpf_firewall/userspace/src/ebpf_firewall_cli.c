@@ -725,11 +725,28 @@ static int valid_word(const char *s) {
     return 1;
 }
 
+/* Commands handled locally that read or rewrite firewall.config. Everything else
+ * is forwarded to the daemon socket and never touches the file, so it skips the
+ * ~180-line config parse (about 0.4 ms of every invocation). Same prefix match
+ * as the dispatch below. */
+static int needs_config(const char *cmd)
+{
+    static const char *const cmds[] = {
+        "START_FW", "STOP_FW", "RESTART_FW", "TCP_SYN", "TCP_ACK", "TCP_RST",
+        "TCP_STOMP", "TCP_SOCKET", "ICMP", "UDP", "GRE", "SET_TCP_SEG", "SET_GEO",
+        "SET_CONN_LIMIT",
+    };
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++)
+        if (strncmp(cmd, cmds[i], strlen(cmds[i])) == 0)
+            return 1;
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) usage();
 
     FirewallConfig config = {0};
-    if (parse_config(CONFIG_PATH, &config) != 0) {
+    if (needs_config(argv[1]) && parse_config(CONFIG_PATH, &config) != 0) {
         fprintf(stderr, "failed\nFirewall config file parsing failed\n");
         free_config(&config);
         return EXIT_FAILURE;

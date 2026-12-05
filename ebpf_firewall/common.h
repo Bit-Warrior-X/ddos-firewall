@@ -609,6 +609,32 @@ struct det_val {
     __u64 bytes;
 };
 
+/* Drop-invalid (mode >= 1) allowlists, one ARRAY element (key 0) of the
+ * validity_policy map. Bit n of allowed_dport / reflection_sport = host-order
+ * UDP port n; bit t of icmp_allowed_type = ICMPv4 type t. Replaces the
+ * udp_allowed_dports / udp_reflection_sports / icmp_allowed_types hash maps:
+ * two hash lookups cost ~60 ns per UDP packet in mode >= 1 (one ~40 ns per
+ * ICMP packet), an array bit test ~1 ns. */
+struct validity_policy {
+    __u8 allowed_dport[8192];
+    __u8 reflection_sport[8192];
+    __u8 icmp_allowed_type[32];
+    /* VALIDITY_POLICY_MAGIC once userspace has written the lists. Until then
+     * (old or not-yet-configured sparta_user) XDP skips the UDP/ICMP list
+     * checks entirely (fail open) instead of dropping every packet. */
+    __u32 populated;
+};
+#define VALIDITY_POLICY_MAGIC 0x56504f4cu   /* "VPOL" */
+
+static inline int udp_port_bit(const __u8 *bits, __u16 port)
+{
+    /* The verifier loses the u16 range across bpf_ntohs (BPF_END), and the
+     * compiler drops a plain & 0x1fff as redundant: hide the value first. */
+    __u32 idx = port;
+    __asm__ __volatile__("" : "+r"(idx));
+    return (bits[(idx >> 3) & 0x1fff] >> (idx & 7)) & 1;
+}
+
 struct invalid_key {
     __u32 dst;
     __u8  reason;

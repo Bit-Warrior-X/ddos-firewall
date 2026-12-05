@@ -1148,17 +1148,46 @@ cleanup:
     return NULL;
 }
 
+/*
+ * Next time (CLOCK_MONOTONIC ns) the blocked_ips sweeper has to walk the map.
+ * A full walk costs O(max_entries) even when the map is empty (~5.5 ms for the
+ * 2M-entry xlarge profile), so it runs only when an entry can actually be due:
+ * at the earliest expiry seen by the previous walk, or earlier when a new block
+ * is reported through blocked_sweep_hint() (XDP block events, manual/bulk/DB
+ * blocks), and at least every BLOCKED_SWEEP_MAX_IDLE_NS as a backstop for
+ * blocks whose ring-buffer event was lost. Enforcement never depends on the
+ * sweep: XDP compares the expiry on every packet; the sweep only reports
+ * BLOCK_END and frees the entry.
+ */
+#define BLOCKED_SWEEP_MAX_IDLE_NS (10ULL * ONE_SECOND_NS)
+static __u64 blocked_sweep_due_ns;   /* 0 = sweep now */
+
+void blocked_sweep_hint(__u64 exp_ns)
+{
+    if (exp_ns == (__u64)-1)
+        return;   /* permanent */
+    __u64 cur = __atomic_load_n(&blocked_sweep_due_ns, __ATOMIC_RELAXED);
+    while (exp_ns < cur &&
+           !__atomic_compare_exchange_n(&blocked_sweep_due_ns, &cur, exp_ns, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
 /* Fallback walk when the kernel lacks batch ops for this map type. */
-static size_t blocked_ips_collect_expired_slow(int fd, __u64 t_now, __u32 *out, size_t cap)
+static size_t blocked_ips_collect_expired_slow(int fd, __u64 t_now, __u32 *out, size_t cap,
+                                               __u64 *next_exp)
 {
     size_t n = 0;
     __u32 key, next;
     __u64 exp;
     int has = bpf_map_get_next_key(fd, NULL, &next) == 0;
     while (has && n < cap) {
-        if (bpf_map_lookup_elem(fd, &next, &exp) == 0 &&
-            exp != (__u64)-1 && exp <= t_now)
-            out[n++] = next;
+        if (bpf_map_lookup_elem(fd, &next, &exp) == 0 && exp != (__u64)-1) {
+            if (exp <= t_now)
+                out[n++] = next;
+            else if (exp < *next_exp)
+                *next_exp = exp;
+        }
         key = next;
         has = bpf_map_get_next_key(fd, &key, &next) == 0;
     }
@@ -1168,8 +1197,9 @@ static size_t blocked_ips_collect_expired_slow(int fd, __u64 t_now, __u32 *out, 
 #define BLOCKED_SWEEP_BATCH 4096
 
 /*
- * Once a second: remove expired (non-permanent) blocked_ips entries and report
- * BLOCK_END. The map is read with bpf_map_lookup_batch (4096 entries per
+ * Remove expired (non-permanent) blocked_ips entries and report BLOCK_END,
+ * checked once a second but walking the map only when blocked_sweep_due_ns says
+ * an entry can be due (see above). The map is read with bpf_map_lookup_batch (4096 entries per
  * syscall instead of two syscalls per entry). Expired keys go into one flat
  * array that lives for the thread's lifetime.
  *
@@ -1214,6 +1244,16 @@ static void *blocked_ips_duration_check_worker(void *arg) {
         const __u64 t_now = now_ns();
         size_t n_exp = 0;
 
+        if (t_now < __atomic_load_n(&blocked_sweep_due_ns, __ATOMIC_RELAXED)) {
+            sleep(1);
+            continue;
+        }
+        /* Re-arm before walking: a hint that arrives during the walk lowers it
+         * again; an entry inserted before this store is seen by the walk. */
+        __atomic_store_n(&blocked_sweep_due_ns, t_now + BLOCKED_SWEEP_MAX_IDLE_NS,
+                         __ATOMIC_RELAXED);
+        __u64 next_exp = (__u64)-1;
+
         if (use_batch) {
             __u32 tok = 0;
             int has_tok = 0;
@@ -1230,9 +1270,14 @@ static void *blocked_ips_duration_check_worker(void *arg) {
                     use_batch = 0;
                     break;
                 }
-                for (__u32 i = 0; i < cnt && n_exp < exp_cap; i++)
-                    if (bvals[i] != (__u64)-1 && bvals[i] <= t_now)
+                for (__u32 i = 0; i < cnt && n_exp < exp_cap; i++) {
+                    if (bvals[i] == (__u64)-1)
+                        continue;
+                    if (bvals[i] <= t_now)
                         expired[n_exp++] = bkeys[i];
+                    else if (bvals[i] < next_exp)
+                        next_exp = bvals[i];
+                }
                 if (eno == ENOENT || cnt == 0)
                     break;
                 tok = out_tok;
@@ -1240,7 +1285,10 @@ static void *blocked_ips_duration_check_worker(void *arg) {
             }
         }
         if (!use_batch)
-            n_exp = blocked_ips_collect_expired_slow(blocked_ips_fd, t_now, expired, exp_cap);
+            n_exp = blocked_ips_collect_expired_slow(blocked_ips_fd, t_now, expired, exp_cap,
+                                                     &next_exp);
+        if (n_exp >= exp_cap)
+            next_exp = t_now;   /* collection capped: walk again next tick */
 
         if (n_exp) {
             struct tm tm_buf;
@@ -1250,12 +1298,18 @@ static void *blocked_ips_duration_check_worker(void *arg) {
                 /* Re-check: the source may have been re-blocked since the walk. */
                 __u64 exp;
                 if (bpf_map_lookup_elem(blocked_ips_fd, &expired[i], &exp) != 0 ||
-                    exp == (__u64)-1 || exp > now_ns())
+                    exp == (__u64)-1)
                     continue;
+                if (exp > now_ns()) {
+                    if (exp < next_exp)
+                        next_exp = exp;
+                    continue;
+                }
                 if (bpf_map_delete_elem(blocked_ips_fd, &expired[i]) == 0)
                     print_firewall_status(tm_info, EVENT_IP_BLOCK_END, expired[i], 0);
             }
         }
+        blocked_sweep_hint(next_exp);
 
         sleep(1);
     }
@@ -1279,6 +1333,8 @@ static int ringbuf_handle_event(void *ctx, void *data, size_t size)
         return -1;
     }
 
+    if (e->ttl_ns)
+        blocked_sweep_hint(e->time + e->ttl_ns);   /* XDP stored exp = time + ttl */
     fw_event_ttl_sec = e->ttl_ns / ONE_SECOND_NS;
     print_firewall_status(&tm_info, e->reason, e->srcip, e->req_id);
     fw_event_ttl_sec = 0;
@@ -2724,10 +2780,6 @@ int clear_fw() {
     if (fd >= 0) clear_batch_map(fd);
     LOG_D("det_counters is cleared\n");
 
-    fd = bpf_object__find_map_fd_by_name(obj, "invalid_counters");
-    if (fd >= 0) clear_batch_map(fd);
-    LOG_D("invalid_counters is cleared\n");
-
     fd = bpf_object__find_map_fd_by_name(obj, "mitigation_mode");
     if (fd >= 0) clear_batch_map(fd);
     LOG_D("mitigation_mode is cleared\n");
@@ -3250,6 +3302,7 @@ int add_block_ip(char *ip, int seconds) {
         LOG_E("Failed to update map %s\n", strerror(errno));
         return err;
     }
+    blocked_sweep_hint(expire_duration);
     if (new_period)
         reset_block_drop_stats(key);
 
@@ -3313,6 +3366,8 @@ int add_block_ips_bulk(char **ips, int n, int seconds, __u32 **out_keys, int *ou
         keys[added++] = key;
     }
 
+    if (added)
+        blocked_sweep_hint(expire);
     *out_keys = keys;
     *out_count = added;
     return added;

@@ -477,7 +477,8 @@ int blocked_ips_callback(void *param_obj, int argc, char **argv, char **azColNam
             expire_duration = nowns + seconds * ONE_SECOND_NS;
         }
 
-        bpf_map_update_elem(blocked_ips_fd, &ip, &expire_duration, BPF_ANY);
+        if (bpf_map_update_elem(blocked_ips_fd, &ip, &expire_duration, BPF_ANY) == 0)
+            blocked_sweep_hint(expire_duration);
     }
     
     return 0;
@@ -752,11 +753,17 @@ static int ensure_usable_ifname(void)
 /* Populate validity allowlist maps from service profile + redesign keys. */
 static int populate_validity_maps(struct bpf_object *obj)
 {
+    /* UDP/ICMP lists: validity_policy bitmaps (current kernel object) or the
+     * older udp_allowed_dports / udp_reflection_sports / icmp_allowed_types
+     * hash maps (kernel objects before round 5). */
+    int pol_fd = bpf_object__find_map_fd_by_name(obj, "validity_policy");
     int udp_fd = bpf_object__find_map_fd_by_name(obj, "udp_allowed_dports");
     int refl_fd = bpf_object__find_map_fd_by_name(obj, "udp_reflection_sports");
     int icmp_fd = bpf_object__find_map_fd_by_name(obj, "icmp_allowed_types");
     int gre_fd = bpf_object__find_map_fd_by_name(obj, "gre_allowed_peers");
-    if (udp_fd < 0 || refl_fd < 0 || icmp_fd < 0 || gre_fd < 0) {
+    static struct validity_policy pol;
+    memset(&pol, 0, sizeof(pol));
+    if ((pol_fd < 0 && (udp_fd < 0 || refl_fd < 0 || icmp_fd < 0)) || gre_fd < 0) {
         LOG_W("Validity maps missing; allowlists skipped\n");
         return 0;
     }
@@ -770,11 +777,15 @@ static int populate_validity_maps(struct bpf_object *obj)
         svc->dns = cfg_dns_override ? 1 : 0;
 
     /* Clear by replacing entries — HASH maps: delete not required for boot. */
+#define UDP_ALLOW(p) do { __u16 p_ = (p); pol.allowed_dport[p_ >> 3] |= 1u << (p_ & 7); \
+                          if (udp_fd >= 0) map_put_u16(udp_fd, p_); } while (0)
+#define UDP_REFL(p)  do { __u16 p_ = (p); pol.reflection_sport[p_ >> 3] |= 1u << (p_ & 7); \
+                          if (refl_fd >= 0) map_put_u16(refl_fd, p_); } while (0)
     if (svc->http3) {
-        map_put_u16(udp_fd, 443);
+        UDP_ALLOW(443);
     }
     if (svc->dns) {
-        map_put_u16(udp_fd, 53);
+        UDP_ALLOW(53);
     }
     /* Always allow common management / NTP when listed in redesign defaults —
      * only ports explicitly opened by service profile + extras are valid under mode≥1.
@@ -787,19 +798,31 @@ static int populate_validity_maps(struct bpf_object *obj)
         for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
             int p = atoi(tok);
             if (p > 0 && p < 65536)
-                map_put_u16(udp_fd, (__u16)p);
+                UDP_ALLOW((__u16)p);
         }
     }
 
     /* Reflection source ports (plan defaults). */
     static const __u16 refl[] = {19, 53, 123, 161, 389, 1900, 3702, 11211};
     for (unsigned i = 0; i < sizeof(refl) / sizeof(refl[0]); i++)
-        map_put_u16(refl_fd, refl[i]);
+        UDP_REFL(refl[i]);
+#undef UDP_ALLOW
+#undef UDP_REFL
 
     /* ICMP: echo reply/request, dest unreachable, time exceeded. */
     static const __u8 ict[] = {0, 3, 8, 11};
-    for (unsigned i = 0; i < sizeof(ict); i++)
-        map_put_u8(icmp_fd, ict[i]);
+    for (unsigned i = 0; i < sizeof(ict); i++) {
+        pol.icmp_allowed_type[ict[i] >> 3] |= 1u << (ict[i] & 7);
+        if (icmp_fd >= 0)
+            map_put_u8(icmp_fd, ict[i]);
+    }
+
+    if (pol_fd >= 0) {
+        __u32 k0 = 0;
+        pol.populated = VALIDITY_POLICY_MAGIC;   /* one update: lists + flag together */
+        if (bpf_map_update_elem(pol_fd, &k0, &pol, BPF_ANY))
+            LOG_E("validity_policy update failed: %s\n", strerror(errno));
+    }
 
     if (svc->gre_tunnels && gre_peers_buf[0]) {
         char *save = NULL;

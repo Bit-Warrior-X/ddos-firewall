@@ -176,10 +176,15 @@ struct {
 
 /* Phase 1: per-{dst,class} and invalid counters (before verdict). */
 #define DET_MAP_SIZE 131072
+/* det_counters is per-CPU: every entry costs 16 B x possible CPUs (1.5 KB on a
+ * 96-CPU host), so 131072 entries pinned ~200 MB. Userspace tracks at most
+ * SHADOW_DST_SLOTS (8192) {dst,class} cells; 32768 keeps 4x that, which also
+ * covers the LRU per-CPU free-list slack (up to 128 entries per CPU). */
+#define DET_PCPU_MAP_SIZE 32768
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
-    __uint(max_entries, DET_MAP_SIZE);
+    __uint(max_entries, DET_PCPU_MAP_SIZE);
     __type(key, struct det_key);
     __type(value, struct det_val);
 } det_counters SEC(".maps");
@@ -191,12 +196,8 @@ struct {
     __type(value, struct det_val);
 } det_class_totals SEC(".maps");
 
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
-    __uint(max_entries, DET_MAP_SIZE);
-    __type(key, struct invalid_key);
-    __type(value, __u64);
-} invalid_counters SEC(".maps");
+/* Per-{dst,reason} invalid_counters (LRU per-CPU, ~110 MB on 96 CPUs) was removed:
+ * nothing ever read it. Host-wide invalid_totals below is what the detector uses. */
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -273,26 +274,14 @@ struct {
 } drop_flow_totals SEC(".maps");
 
 /* Validity allowlists (populated from service profile / redesign.config). */
+/* Allowed UDP dest ports, reflection source ports, allowed ICMP types
+ * (bitmaps, see common.h). */
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 64);
-    __type(key, __u16);   /* host-order dest UDP port */
-    __type(value, __u8);
-} udp_allowed_dports SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 32);
-    __type(key, __u16);   /* host-order source UDP port (reflection) */
-    __type(value, __u8);
-} udp_reflection_sports SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 32);
-    __type(key, __u8);    /* ICMP type */
-    __type(value, __u8);
-} icmp_allowed_types SEC(".maps");
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct validity_policy);
+} validity_policy SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -600,15 +589,7 @@ static __always_inline void invalid_count(__u32 dst, __u8 reason)
     if (reason >= INVALID_REASON_MAX)
         return;
 
-    struct invalid_key ik = { .dst = dst, .reason = reason };
-    __u64 *iv = bpf_map_lookup_elem(&invalid_counters, &ik);
-    if (iv) {
-        *iv += 1;
-    } else {
-        __u64 one = 1;
-        bpf_map_update_elem(&invalid_counters, &ik, &one, BPF_ANY);
-    }
-
+    (void)dst;
     __u32 rk = reason;
     __u64 *tot = bpf_map_lookup_elem(&invalid_totals, &rk);
     if (tot)
@@ -1051,7 +1032,14 @@ static __always_inline void *ipv6_skip_exthdr(struct ipv6hdr *ip6, void *data_en
             if (p + 8 > data_end)
                 return NULL;
             nexthdr = *(__u8 *)p;
+            /* Non-first fragment: what follows is payload, not an L4 header.
+             * Report the protocol but no L4 pointer (same as IPv4). */
+            __u16 frag_off = bpf_ntohs(*(__u16 *)(p + 2)) & 0xFFF8;
             p += 8;
+            if (frag_off) {
+                *nexthdr_out = nexthdr;
+                return NULL;
+            }
         } else {
             break;
         }
@@ -1241,6 +1229,35 @@ static __always_inline __u8 mitigation_mode_for(__u32 dst, __u8 class, __u64 *no
     return m->mode;
 }
 
+/* 1 = reflection source port or dest port not allowlisted (drop candidate). */
+static __always_inline int udp_ports_invalid(__u16 sport, __u16 dport)
+{
+    __u32 k = 0;
+    struct validity_policy *pol = bpf_map_lookup_elem(&validity_policy, &k);
+    if (!pol || pol->populated != VALIDITY_POLICY_MAGIC)
+        return 0;   /* not configured: fail open */
+    return udp_port_bit(pol->reflection_sport, sport) ||
+           !udp_port_bit(pol->allowed_dport, dport);
+}
+
+/* 1 if a *connected* local UDP socket would receive this datagram, i.e. it is a
+ * reply to traffic this host started (resolver/unbound DNS answers from :53, NTP
+ * from :123, QUIC/HTTP3 client replies from :443). A connected socket only
+ * matches its exact peer, so a reflection flood cannot hit one unless it guesses
+ * the peer address and the ephemeral port. Unconnected (listening) sockets do not
+ * count: allowing those is what the allowed_dport list is for. Used by both families
+ * before the UDP allowlist / reflection-port drop. */
+static __always_inline int udp_local_reply(struct xdp_md *ctx,
+                                           struct bpf_sock_tuple *t, __u32 tlen)
+{
+    struct bpf_sock *sk = bpf_sk_lookup_udp(ctx, t, tlen, BPF_F_CURRENT_NETNS, 0);
+    if (!sk)
+        return 0;
+    __u16 peer_port = sk->dst_port;
+    bpf_sk_release(sk);
+    return peer_port != 0;
+}
+
 /* Phase 4: drop packets that fail cheap validity when mode ≥ DROP_INVALID.
  * Returns 1 if caller should XDP_DROP. */
 static __always_inline int should_drop_invalid(
@@ -1264,41 +1281,54 @@ static __always_inline int should_drop_invalid(
         struct udphdr *uh = l4;
         __u16 dport = bpf_ntohs(uh->dest);
         __u16 sport = bpf_ntohs(uh->source);
-        if (bpf_map_lookup_elem(&udp_reflection_sports, &sport))
+        if (udp_ports_invalid(sport, dport)) {
+            struct bpf_sock_tuple t = {};
+            t.ipv4.saddr = iph->saddr;
+            t.ipv4.daddr = iph->daddr;
+            t.ipv4.sport = uh->source;
+            t.ipv4.dport = uh->dest;
+            if (udp_local_reply(ctx, &t, sizeof(t.ipv4))) {
+                count_valid_pass(PASS_REASON_SOCKET);
+                return 0;
+            }
             return 1;
-        if (!bpf_map_lookup_elem(&udp_allowed_dports, &dport))
-            return 1;
-        /* Optional QUIC: UDP/443 long-header Initial should be ≥ 1200. */
+        }
+        /* Optional QUIC (server side, dport 443): a client datagram carrying an
+         * Initial packet must be padded to >= 1200 bytes (RFC 9000 14.1). Only
+         * Initial is checked: Handshake / 0-RTT long-header packets may be short.
+         * Initial = long-header type 0 in QUIC v1, type 1 in QUIC v2 (RFC 9369);
+         * other versions (incl. version negotiation) are left alone. */
         if (svc->quic_header_check && dport == 443) {
             __u16 ulen = bpf_ntohs(uh->len);
-            if (ulen >= sizeof(*uh) + 1) {
-                __u8 *payload = (__u8 *)(uh + 1);
-                if ((void *)(payload + 1) <= data_end) {
-                    __u8 first = *payload;
-                    /* Long header: form bit set (0x80). */
-                    if (first & 0x80) {
-                        __u16 plen = ulen - sizeof(*uh);
-                        if (plen < 1200)
-                            return 1;
-                    }
-                }
+            __u8 *q = (__u8 *)(uh + 1);
+            if (ulen >= sizeof(*uh) + 5 && (void *)(q + 5) <= data_end &&
+                (q[0] & 0x80)) {
+                __u32 ver = ((__u32)q[1] << 24) | ((__u32)q[2] << 16) |
+                            ((__u32)q[3] << 8) | (__u32)q[4];
+                __u8 ptype = (q[0] >> 4) & 3;
+                if (((ver == 0x00000001 && ptype == 0) ||
+                     (ver == 0x6b3343cf && ptype == 1)) &&
+                    ulen - sizeof(*uh) < 1200)
+                    return 1;
             }
         }
         return 0;
     }
 
-    /* ICMP: only allowed types. */
-    if (dclass == DET_CLASS_ICMP && l4 &&
-        (void *)((struct icmphdr *)l4 + 1) <= data_end) {
-        struct icmphdr *ih = l4;
-        __u8 itype = ih->type;
-        if (svc->icmp_drop_fragments) {
-            __u16 frag_off_host = bpf_ntohs(iph->frag_off);
-            if (frag_off_host & 0x1FFF)
+    /* ICMP: only allowed types. Non-first fragments carry no ICMP header
+     * (l4 == NULL); they are dropped only when icmp_drop_fragments is set. */
+    if (dclass == DET_CLASS_ICMP) {
+        if (svc->icmp_drop_fragments && (bpf_ntohs(iph->frag_off) & 0x1FFF))
+            return 1;
+        if (l4 && (void *)((struct icmphdr *)l4 + 1) <= data_end) {
+            struct icmphdr *ih = l4;
+            __u8 itype = ih->type;
+            __u32 k = 0;
+            struct validity_policy *pol = bpf_map_lookup_elem(&validity_policy, &k);
+            if (pol && pol->populated == VALIDITY_POLICY_MAGIC &&
+                !((pol->icmp_allowed_type[itype >> 3] >> (itype & 7)) & 1))
                 return 1;
         }
-        if (!bpf_map_lookup_elem(&icmp_allowed_types, &itype))
-            return 1;
         return 0;
     }
 
@@ -1611,6 +1641,14 @@ int xdp_mitigate_v4(struct xdp_md *ctx, __u32 l3_off, __u32 dclass_arg)
             tcp_fin = tcph->fin;
             tcp_rst = tcph->rst;
         }
+    } else if ((iph->protocol == IPPROTO_UDP || iph->protocol == IPPROTO_ICMP) &&
+               !(bpf_ntohs(iph->frag_off) & 0x1FFF)) {
+        /* UDP / ICMP header for should_drop_invalid (allowlist, reflection
+         * ports, QUIC, ICMP types). Not for non-first fragments: no L4 header.
+         * udphdr and icmphdr are both 8 bytes. */
+        void *h = (void *)iph + iph->ihl * 4;
+        if (h + 8 <= data_end)
+            l4 = h;
     }
 
     if (should_drop_invalid(ctx, iph, dclass, mode, have_tcp, l4, data_end,
@@ -1789,11 +1827,18 @@ int xdp_handle_v6(struct xdp_md *ctx, __u32 l3_off)
                 struct udphdr *uh6 = l4v6;
                 __u16 dport = bpf_ntohs(uh6->dest);
                 __u16 sport = bpf_ntohs(uh6->source);
-                if (bpf_map_lookup_elem(&udp_reflection_sports, &sport) ||
-                    !bpf_map_lookup_elem(&udp_allowed_dports, &dport)) {
-                    count_drop_invalid();
-                    traffic_stats->blocked_traffic += packet_size;
-                    return XDP_DROP;
+                struct bpf_sock_tuple t6 = {};
+                if (udp_ports_invalid(sport, dport)) {
+                    __builtin_memcpy(t6.ipv6.saddr, &ip6->saddr, 16);
+                    __builtin_memcpy(t6.ipv6.daddr, &ip6->daddr, 16);
+                    t6.ipv6.sport = uh6->source;
+                    t6.ipv6.dport = uh6->dest;
+                    if (!udp_local_reply(ctx, &t6, sizeof(t6.ipv6))) {
+                        count_drop_invalid();
+                        traffic_stats->blocked_traffic += packet_size;
+                        return XDP_DROP;
+                    }
+                    count_valid_pass(PASS_REASON_SOCKET);
                 }
             }
             if (nexthdr == IPPROTO_TCP && l4v6 &&
