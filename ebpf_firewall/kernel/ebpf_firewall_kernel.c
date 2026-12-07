@@ -93,9 +93,14 @@ struct {
     __uint(max_entries, 256 * 1024);
 } ring_buf_events SEC(".maps");
 
+/* fixed_ip events: one per source crossing a fixed/burst limit (gated by the
+ * per-dst caps to a few thousand a second even at production caps) plus
+ * [NORMAL] per-source window roll-overs. Userspace drains it at least every
+ * 250 ms; 8 MB = 200k records. Was 64 MB, which only hid that the old consumer
+ * never drained [NORMAL] (BPF_RB_NO_WAKEUP) records. */
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 64 * 1024 * 1024);
+    __uint(max_entries, 8 * 1024 * 1024);
 } fixed_ip_ring_buf_events SEC(".maps");
 
 struct {
@@ -282,6 +287,23 @@ struct {
     __type(key, __u32);
     __type(value, struct validity_policy);
 } validity_policy SEC(".maps");
+
+/* UDP replies to source-NATed (container) flows, mirrored from conntrack by
+ * userspace (NEW adds, DESTROY removes). Their socket lives in the container
+ * netns, so udp_local_reply() cannot see it and, with mode >= DROP_INVALID, a
+ * reply from :53/:123/... was dropped as reflection. Exact 4-tuple incl. the
+ * NAT port, like the connected-socket check. Empty (old userspace) = previous
+ * behaviour. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct udp_nat_key);
+    __type(value, __u8);
+} udp_nat_reply SEC(".maps");
+
+/* Set to 1 by userspace before its first udp_nat_reply insert: hosts with no
+ * NATed UDP flows skip the ~30 ns lookup on every reflection-flood packet. */
+volatile __u32 udp_nat_active SEC(".data.udpnat") = 0;
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -1289,6 +1311,14 @@ static __always_inline int should_drop_invalid(
             t.ipv4.dport = uh->dest;
             if (udp_local_reply(ctx, &t, sizeof(t.ipv4))) {
                 count_valid_pass(PASS_REASON_SOCKET);
+                return 0;
+            }
+            struct udp_nat_key nk = {
+                .saddr = iph->saddr, .daddr = iph->daddr,
+                .sport = uh->source, .dport = uh->dest,
+            };
+            if (udp_nat_active && bpf_map_lookup_elem(&udp_nat_reply, &nk)) {
+                count_valid_pass(PASS_REASON_MIRROR);
                 return 0;
             }
             return 1;

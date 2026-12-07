@@ -2162,6 +2162,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Absent in older kernel objects: the mirror then stays off. */
+    conntrack_set_udp_nat_map(bpf_object__find_map_fd_by_name(obj, "udp_nat_reply"),
+                              bpf_object__find_map_fd_by_name(obj, ".data.udpnat"));
     if (init_conntrack(tcp_established_map_fd, tcp_connection_map_fd, blocked_ips_map_fd) < 0) {
         LOG_E( "Failed to init conntrack\n");
         goto cleanup;

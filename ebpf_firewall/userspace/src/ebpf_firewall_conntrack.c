@@ -438,12 +438,107 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
      return (flags & CT_TCP_FLAG_SEEN_SYN) != 0;
  }
 
+ /*
+  * UDP NAT reply mirror. Replies to container (source-NATed) UDP flows reach XDP
+  * before conntrack undoes the NAT and the receiving socket is in the container
+  * netns, so in mode >= DROP_INVALID a reply from a reflection port (DNS :53,
+  * NTP :123, ...) was dropped. Mirror the reply tuple of every source-NATed UDP
+  * conntrack entry into udp_nat_reply; XDP passes an exact 4-tuple match.
+  * Fed by its own event socket (NEW + DESTROY, kernel-filtered to UDP from
+  * private source ranges) and by the existing full dumps.
+  */
+ static struct nfct_handle *uh = NULL;   /* UDP NEW + DESTROY, private sources */
+ static int udp_nat_fd = -1;
+ static int udp_nat_active_fd = -1;     /* .data.udpnat: XDP skips the lookup while 0 */
+ static int udp_nat_active_set;
+
+ void conntrack_set_udp_nat_map(int fd, int active_fd)
+ {
+     udp_nat_fd = fd;
+     udp_nat_active_fd = active_fd;
+ }
+
+ static int udp_nat_cb(enum nf_conntrack_msg_type type, struct nf_conntrack *ct, void *data)
+ {
+     (void)data;
+     if (udp_nat_fd < 0 ||
+         nfct_get_attr_u8(ct, ATTR_ORIG_L3PROTO) != AF_INET ||
+         nfct_get_attr_u8(ct, ATTR_ORIG_L4PROTO) != IPPROTO_UDP)
+         return NFCT_CB_CONTINUE;
+     __u32 orig_sip = nfct_get_attr_u32(ct, ATTR_ORIG_IPV4_SRC);
+     struct udp_nat_key k = {
+         .saddr = nfct_get_attr_u32(ct, ATTR_REPL_IPV4_SRC),
+         .daddr = nfct_get_attr_u32(ct, ATTR_REPL_IPV4_DST),
+         .sport = nfct_get_attr_u16(ct, ATTR_REPL_PORT_SRC),
+         .dport = nfct_get_attr_u16(ct, ATTR_REPL_PORT_DST),
+     };
+     if (k.daddr == orig_sip)
+         return NFCT_CB_CONTINUE;    /* not source-NATed: a host socket gets the reply */
+     if (type == NFCT_T_DESTROY) {
+         bpf_map_delete_elem(udp_nat_fd, &k);
+         return NFCT_CB_CONTINUE;
+     }
+     if (!udp_nat_active_set) {
+         __u32 zero = 0, one = 1;
+         /* Without the hint XDP would never look; stay off rather than half on. */
+         if (udp_nat_active_fd < 0 ||
+             bpf_map_update_elem(udp_nat_active_fd, &zero, &one, BPF_ANY) != 0)
+             return NFCT_CB_CONTINUE;
+         udp_nat_active_set = 1;
+     }
+     bpf_map_update_elem(udp_nat_fd, &k, &(__u8){1}, BPF_ANY);
+     return NFCT_CB_CONTINUE;
+ }
+
+ static void udp_nat_open(void)
+ {
+     if (udp_nat_fd < 0 || udp_nat_active_fd < 0) {
+         LOG_I("UDP NAT reply mirror off (kernel object has no udp_nat_reply)\n");
+         return;
+     }
+     uh = nfct_open(CONNTRACK, NF_NETLINK_CONNTRACK_NEW | NF_NETLINK_CONNTRACK_DESTROY);
+     if (!uh) {
+         LOG_W("UDP NAT reply mirror off: nfct_open %s\n", strerror(errno));
+         return;
+     }
+     /* Only UDP flows started by private (container / NAT) sources: a spoofed
+      * flood from public sources never generates events here. */
+     static const struct { __u32 addr, mask; } priv[] = {
+         { 0x0A000000, 0xFF000000 },   /* 10.0.0.0/8 */
+         { 0xAC100000, 0xFFF00000 },   /* 172.16.0.0/12 (docker0 default pools) */
+         { 0xC0A80000, 0xFFFF0000 },   /* 192.168.0.0/16 */
+         { 0x64400000, 0xFFC00000 },   /* 100.64.0.0/10 */
+     };
+     struct nfct_filter *flt = nfct_filter_create();
+     int ok = flt != NULL;
+     if (flt) {
+         nfct_filter_add_attr_u32(flt, NFCT_FILTER_L4PROTO, IPPROTO_UDP);
+         for (size_t i = 0; i < sizeof(priv) / sizeof(priv[0]); i++) {
+             struct nfct_filter_ipv4 f = { .addr = priv[i].addr, .mask = priv[i].mask };
+             nfct_filter_add_attr(flt, NFCT_FILTER_SRC_IPV4, &f);
+         }
+         ok = nfct_filter_attach(nfct_fd(uh), flt) == 0;
+         nfct_filter_destroy(flt);
+     }
+     if (!ok || nfct_callback_register(uh, NFCT_T_ALL, udp_nat_cb, NULL) < 0) {
+         /* Unfiltered it would see every UDP flow: rather stay off. */
+         LOG_W("UDP NAT reply mirror off: filter/callback setup failed: %s\n", strerror(errno));
+         nfct_close(uh);
+         uh = NULL;
+         return;
+     }
+     set_socket_buffer_size(nfct_fd(uh), BUFFER_SIZE);
+     LOG_I("UDP NAT reply mirror on\n");
+ }
+
  /* Connection event callback */
  static int event_cb(enum nf_conntrack_msg_type type,
                      struct nf_conntrack *ct,
                      void *data)
  {
      uint8_t proto = nfct_get_attr_u8(ct, ATTR_ORIG_L4PROTO);
+     if (proto == IPPROTO_UDP)   /* only the unfiltered dumps deliver UDP here */
+         return udp_nat_cb(type, ct, data);
      if (proto != IPPROTO_TCP)
          return NFCT_CB_CONTINUE;
  
@@ -546,6 +641,14 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
          close(epoll_fd);
          return NULL;
      }
+     int udpfd = uh ? nfct_fd(uh) : -1;
+     if (udpfd >= 0) {
+         struct epoll_event uev = { .events = EPOLLIN | EPOLLERR | EPOLLHUP, .data.fd = udpfd };
+         if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, udpfd, &uev) < 0) {
+             LOG_W("UDP NAT reply mirror off: epoll_ctl %s\n", strerror(errno));
+             udpfd = -1;
+         }
+     }
  
      time_t last_recovery_dump = 0;
      unsigned long overflows_suppressed = 0;
@@ -558,6 +661,17 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
              break;
          }
          for (int i = 0; i < n; i++) {
+             if (udpfd >= 0 && events[i].data.fd == udpfd) {
+                 /* Lost events (ENOBUFS): the next full dump (TCP overflow
+                  * recovery) re-adds live entries; a stale key only lets that
+                  * exact 4-tuple through until LRU eviction. */
+                 if (nfct_catch(uh) < 0 && errno != ENOBUFS && errno != EINTR) {
+                     LOG_W("UDP NAT reply mirror stopped: nfct_catch %s\n", strerror(errno));
+                     epoll_ctl(epoll_fd, EPOLL_CTL_DEL, udpfd, NULL);
+                     udpfd = -1;
+                 }
+                 continue;
+             }
              if (events[i].data.fd == nfctfd) {
                  int ret = nfct_catch(handle);
                  if (ret < 0 && errno == ENOBUFS) {
@@ -733,6 +847,7 @@ void conntrack_prepare_start(void)
          return -1;
      }
      struct nfct_handle *qh = dh ? dh : h;
+     udp_nat_open();   /* before the dump: no window where a new flow is missed */
  
      LOG_D("Loading existing connections...\n");
  
@@ -775,6 +890,7 @@ void conntrack_prepare_start(void)
  }
  
  void close_conntrack() {
+     if (uh) { nfct_close(uh); uh = NULL; }
      if (dh) { nfct_close(dh); dh = NULL; }
      if (h) nfct_close(h);
  }

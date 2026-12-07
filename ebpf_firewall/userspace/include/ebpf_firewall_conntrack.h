@@ -8,6 +8,8 @@ struct bpf_object;
 int init_conntrack(int tcp_established_fd, int tcp_connection_map_fd, int block_ips_map_fd);
 int flush_all_tcp_conntrack(void);
 void conntrack_prepare_start(void);
+/* udp_nat_reply map fd (or -1 when the kernel object lacks it); call before init_conntrack. */
+void conntrack_set_udp_nat_map(int fd, int active_fd);
 
 /*
  * When an IP is added to blocked_ips: drop its TCP conntrack entries in the

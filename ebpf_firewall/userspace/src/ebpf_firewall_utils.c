@@ -524,23 +524,27 @@ static char* extract_algorithm(char* lic_json) {
     return get_json_string_after_colon(valpos);
 }
 
-/* Convert struct tm (assumed UTC) to time_t without timegm(). */
+/* Convert struct tm (assumed UTC) to time_t without timegm() and without touching
+ * TZ: the old setenv("TZ")/mktime/unsetenv dance raced getenv/localtime_r in the
+ * other threads (and in angelos, which builds this file too). Days-from-civil
+ * (H. Hinnant); linear in mday/hour/min/sec, so out-of-range values (Feb 31,
+ * second 60) normalize exactly as mktime/timegm do. */
 static time_t timegm_compat(struct tm *tm_utc) {
-    char *old_tz = getenv("TZ");
-    char *backup = old_tz ? strdup(old_tz) : NULL;
-
-    setenv("TZ", "UTC", 1);
-    tzset();
-    time_t t = mktime(tm_utc); /* interpreted as UTC because TZ=UTC */
-
-    if (backup) {
-        setenv("TZ", backup, 1);
-        free(backup);
-    } else {
-        unsetenv("TZ");
-    }
-    tzset();
-    return t;
+    long long y = (long long)tm_utc->tm_year + 1900;
+    long long m = tm_utc->tm_mon;               /* 0..11 from strptime */
+    y += m / 12;
+    m %= 12;
+    if (m < 0) { m += 12; y--; }
+    m += 1;                                     /* 1..12 */
+    y -= m <= 2;
+    long long era = (y >= 0 ? y : y - 399) / 400;
+    long long yoe = y - era * 400;                                   /* [0, 399] */
+    long long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5;          /* [0, 365] */
+    long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;           /* [0, 146096] */
+    long long days = era * 146097 + doe - 719468;   /* 1970-03-01 shift; mday added below */
+    days += (long long)tm_utc->tm_mday - 1;
+    return (time_t)(((days * 24 + tm_utc->tm_hour) * 60 + tm_utc->tm_min) * 60
+                    + tm_utc->tm_sec);
 }
 
 /* Parse strict "YYYY-MM-DDTHH:MM:SSZ" (UTC) */

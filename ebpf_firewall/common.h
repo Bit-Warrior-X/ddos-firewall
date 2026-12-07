@@ -618,6 +618,16 @@ struct det_val {
  * udp_allowed_dports / udp_reflection_sports / icmp_allowed_types hash maps:
  * two hash lookups cost ~60 ns per UDP packet in mode >= 1 (one ~40 ns per
  * ICMP packet), an array bit test ~1 ns. */
+/* udp_nat_reply key: an inbound UDP reply to a flow that conntrack source-NATed
+ * (Docker / masqueraded containers), as it appears on the wire: remote -> our
+ * public address and the NAT-chosen port. Network byte order throughout. */
+struct udp_nat_key {
+    __u32 saddr;
+    __u32 daddr;
+    __u16 sport;
+    __u16 dport;
+};
+
 struct validity_policy {
     __u8 allowed_dport[8192];
     __u8 reflection_sport[8192];
