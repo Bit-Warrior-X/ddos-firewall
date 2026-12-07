@@ -731,12 +731,28 @@ static void handle_getmachineid(int cfd, char **argv, int argc) {
     }
 }
 
+/* TRAFFIC_TIMESTAMPS [after]: with `after` (unix seconds, digits only) only
+ * timestamps strictly greater than it are listed, same order and format. */
 static void handle_traffic_timestamps(int cfd, char **argv, int argc) {
     //LOG_D("handle_traffic_timestamps: %s\n", argv[0]);
     //for (int i = 1; i < argc; i++) {
         //LOG_D("argv[%d]: %s\n", i, argv[i]);
     //}
-    if (argc != 1) { reply(cfd, "failed\nUsage failed\n"); return; }
+    if (argc != 1 && argc != 2) { reply(cfd, "failed\nUsage failed\n"); return; }
+
+    __u64 after = 0;
+    if (argc == 2) {
+        const char *a = argv[1];
+        size_t alen = strlen(a);
+        if (alen == 0 || alen > 20 || strspn(a, "0123456789") != alen) {
+            reply(cfd, "failed\nUsage failed\n");
+            return;
+        }
+        errno = 0;
+        unsigned long long v = strtoull(a, NULL, 10);
+        if (errno == ERANGE) { reply(cfd, "failed\nUsage failed\n"); return; }
+        after = (__u64)v;
+    }
 
     int first_zero = -1;
     for (int i = 0; i < TRAFFIC_STATS_SLOTS; i++) {
@@ -779,9 +795,10 @@ static void handle_traffic_timestamps(int cfd, char **argv, int argc) {
     len += (size_t)snprintf(data + len, cap - len, "ok\n");
     for (int n = 0; n < count; n++) {
         int i = (oldest + n) % TRAFFIC_STATS_SLOTS;
-        if (global_traffic_stats[i].timestamp == 0)
+        __u64 ts = global_traffic_stats[i].timestamp;
+        if (ts == 0 || ts <= after)
             continue;
-        len += (size_t)snprintf(data + len, cap - len, "%llu,", global_traffic_stats[i].timestamp);
+        len += (size_t)snprintf(data + len, cap - len, "%llu,", ts);
     }
     len += (size_t)snprintf(data + len, cap - len, "\n");
     reply(cfd, "%s", data);

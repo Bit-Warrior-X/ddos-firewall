@@ -58,7 +58,7 @@ static void usage(void) {
 "  HEALTH_CHECK : Check the health status of sparta\n"
 "  GET_BLOCKLIST <filter_type> <filter_ip> <filter_date> : Get the filtered block list ips\n"
 "  GET_MACHINE_ID : Get machine id\n"
-"  TRAFFIC_TIMESTAMPS : Get all traffic timestamps\n"
+"  TRAFFIC_TIMESTAMPS [after] : Get all traffic timestamps, or only those > after (unix seconds)\n"
 "  TRAFFIC_STATS <timestamp> : Get traffic stats for a given timestamp\n"
 , stderr);
     exit(EXIT_FAILURE);
