@@ -779,8 +779,14 @@ function _M.run(site_id, opts)
     return false
 end
 
+local function get_var(name)
+    return ngx.var[name]
+end
+
+-- pcall(get_var, ...) rather than a fresh closure per call: FNEW is not
+-- JIT-compiled, so the closure aborted every trace through the log phase.
 local function take_stream_key(var, ctx_field)
-    local ok, v = pcall(function() return ngx.var[var] end)
+    local ok, v = pcall(get_var, var)
     if ok and v and v ~= "" then
         return v
     end

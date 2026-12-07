@@ -197,47 +197,78 @@ local function wrap_rule_with_hosts(rule_body, domains)
     return host_clause .. " \nAND \n" .. rule_body
 end
 
+--- Sites in a fixed order: numeric site id ascending (non-numeric ids after,
+--- by string), each with its hosts sorted. pairs() order over the domain map
+--- differs between workers and restarts, and each site's priority offset below
+--- is its position here, so iterating the map directly gave the same rule a
+--- different priority (and, where two sites' Host lists overlap, a different
+--- winner) depending on which worker applied the version.
+local function ordered_sites(site_domains)
+    local sites = {}
+    for site_id, domains in pairs(site_domains) do
+        if type(domains) == "table" and #domains > 0 then
+            local hosts = {}
+            for i = 1, #domains do
+                hosts[i] = tostring(domains[i])
+            end
+            table.sort(hosts)
+            sites[#sites + 1] = { id = site_id, num = tonumber(site_id), hosts = hosts }
+        end
+    end
+    table.sort(sites, function(a, b)
+        if a.num and b.num then
+            if a.num ~= b.num then
+                return a.num < b.num
+            end
+        elseif a.num or b.num then
+            return a.num ~= nil
+        end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return sites
+end
+
 --- Build merged { id, rules } for one ACL type across all sites (Host-scoped).
-local function build_merged_cfg(rule_meta)
-    local site_domains = site_resolver.list_site_domains()
+--- sites: ordered_sites() result, shared by all rule types of one apply so a
+--- domain-map refresh during the (yielding) rebuild cannot mix site sets.
+local function build_merged_cfg(rule_meta, sites)
+    sites = sites or ordered_sites(site_resolver.list_site_domains())
     local merged = {}
     local priority_base = 0
 
-    for site_id, domains in pairs(site_domains) do
-        if type(domains) == "table" and #domains > 0 then
-            local key = redis_key(site_id, rule_meta.name)
-            local cfg
-            if cache then
-                local err
-                -- Read through to the shm: the subscriber that invalidated
-                -- this key may run in another worker (its delete is not
-                -- polled into this worker's L1).
-                cache.lru:delete(key)
-                cfg, err = cache:get(key, nil, loader_rule, key)
-                if not cfg and err and err ~= "not_found" then
-                    log(WARN, "failed loading ", key, ": ", tostring(err))
-                end
-            else
-                cfg = loader_rule(key)
+    for _, site in ipairs(sites) do
+        local key = redis_key(site.id, rule_meta.name)
+        local cfg
+        if cache then
+            local err
+            -- Read through to the shm: the subscriber that invalidated
+            -- this key may run in another worker (its delete is not
+            -- polled into this worker's L1).
+            cache.lru:delete(key)
+            cfg, err = cache:get(key, nil, loader_rule, key)
+            if not cfg and err and err ~= "not_found" then
+                log(WARN, "failed loading ", key, ": ", tostring(err))
             end
+        else
+            cfg = loader_rule(key)
+        end
 
-            if type(cfg) == "table" and type(cfg.rules) == "table" then
-                for _, r in ipairs(cfg.rules) do
-                    if type(r) == "table" then
-                        local wrapped = wrap_rule_with_hosts(r.rule, domains)
-                        if wrapped then
-                            local prio = tonumber(r.priority) or 0
-                            merged[#merged + 1] = {
-                                action = tonumber(r.action) or 3,
-                                priority = priority_base + prio,
-                                rule = wrapped,
-                            }
-                        end
+        if type(cfg) == "table" and type(cfg.rules) == "table" then
+            for _, r in ipairs(cfg.rules) do
+                if type(r) == "table" then
+                    local wrapped = wrap_rule_with_hosts(r.rule, site.hosts)
+                    if wrapped then
+                        local prio = tonumber(r.priority) or 0
+                        merged[#merged + 1] = {
+                            action = tonumber(r.action) or 3,
+                            priority = priority_base + prio,
+                            rule = wrapped,
+                        }
                     end
                 end
             end
-            priority_base = priority_base + 100000
         end
+        priority_base = priority_base + 100000
     end
 
     return {
@@ -304,8 +335,9 @@ function _M.apply_to_engine(ver)
     end
 
     local all_ok = true
+    local sites = ordered_sites(site_resolver.list_site_domains())
     for _, rule in ipairs(acl_rules) do
-        local cfg = build_merged_cfg(rule)
+        local cfg = build_merged_cfg(rule, sites)
         local ok_set, res, set_err = pcall(handle_acl.set_acl_rule, cfg)
         if not ok_set or not res then
             all_ok = false
