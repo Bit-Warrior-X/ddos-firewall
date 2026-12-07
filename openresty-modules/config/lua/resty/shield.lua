@@ -13,6 +13,7 @@ local shield_decisions = require "resty.shield_decisions"
 local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
 local site_attack = require "resty.site_attack"
+local shield_streams = require "resty.shield_streams"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
 if not ok_mm then
     maxminddb = nil
@@ -488,54 +489,6 @@ local function mac_scan_check(site_id, ip, mac, settings)
     return false
 end
 
---- Stream counter keys must survive cache_manager's ngx.exec (which drops
---- ngx.ctx), so they travel in $shield_st_ip / $shield_st_user (declared with
---- `set` in server_main_acl.conf). ngx.ctx is the fallback for configs that
---- predate those variables.
-local function remember_stream_key(var, ctx_field, key)
-    if not pcall(function() ngx.var[var] = key end) then
-        ngx.ctx[ctx_field] = key
-    end
-end
-
-local function stream_limit_check(site_id, ip, username, settings)
-    local d = dict()
-    if not d then
-        return false
-    end
-    local per_ip = tonumber(settings.concurrentStreamsPerIp) or 3
-    local per_user = tonumber(settings.concurrentStreamsPerUser) or 3
-    local conn = tostring(ngx.var.connection or ngx.worker.pid()) .. ":" .. tostring(ngx.var.connection_requests or 0)
-    -- refresh lease keys; count approximate via incr of active markers
-    if per_ip > 0 then
-        local ik = "st:ip:" .. site_id .. ":" .. ip .. ":" .. conn
-        if d:add(ik, 1, 120) then
-            local ck = "st:ipc:" .. site_id .. ":" .. ip
-            local n = d:incr(ck, 1, 0, 120) or 1
-            if n > per_ip then
-                -- Undone here; must not be released again in the log phase.
-                d:incr(ck, -1, 0, 120)
-                return true, "ip"
-            end
-            remember_stream_key("shield_st_ip", "_shield_stream_ip_key", ck)
-        end
-    end
-    if username and per_user > 0 then
-        local uk = "st:u:" .. site_id .. ":" .. username .. ":" .. conn
-        if d:add(uk, 1, 120) then
-            local ck = "st:uc:" .. site_id .. ":" .. username
-            local n = d:incr(ck, 1, 0, 120) or 1
-            if n > per_user then
-                -- Undone here; must not be released again in the log phase.
-                d:incr(ck, -1, 0, 120)
-                return true, "user"
-            end
-            remember_stream_key("shield_st_user", "_shield_stream_user_key", ck)
-        end
-    end
-    return false
-end
-
 local function smart_score_and_maybe_ban(site_id, ip, settings, signals)
     local mode = tostring(settings.smartMode or "monitor"):lower()
     if mode == "off" then
@@ -815,7 +768,7 @@ function _M.run(site_id, opts)
 
     -- Concurrent streams
     if shield_xtream.is_stream_path(uri) then
-        local over, kind = stream_limit_check(site_id, ip, username, settings)
+        local over, kind = shield_streams.check(site_id, ip, username, settings, ngx.var.uri)
         if over then
             refuse(site_id, "stream_limit", 444, {
                 username = username,
@@ -828,33 +781,9 @@ function _M.run(site_id, opts)
     return false
 end
 
-local function get_var(name)
-    return ngx.var[name]
-end
-
--- pcall(get_var, ...) rather than a fresh closure per call: FNEW is not
--- JIT-compiled, so the closure aborted every trace through the log phase.
-local function take_stream_key(var, ctx_field)
-    local ok, v = pcall(get_var, var)
-    if ok and v and v ~= "" then
-        return v
-    end
-    return ngx.ctx[ctx_field]
-end
-
+--- Log phase: end this request's open stream (resty.shield_streams).
 function _M.log_stream_release()
-    local d = dict()
-    if not d then
-        return
-    end
-    local ik = take_stream_key("shield_st_ip", "_shield_stream_ip_key")
-    if ik then
-        d:incr(ik, -1, 0, 120)
-    end
-    local uk = take_stream_key("shield_st_user", "_shield_stream_user_key")
-    if uk then
-        d:incr(uk, -1, 0, 120)
-    end
+    shield_streams.log_release()
 end
 
 return _M
