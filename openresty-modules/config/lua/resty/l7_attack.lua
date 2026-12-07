@@ -178,13 +178,14 @@ local function record_detail(cls, status, is_error, sample)
 end
 
 --- log_by_lua entry point (every request, before l7_guard).
-function _M.record()
+--- status: $status if the caller already read it (resty.log_phase).
+function _M.record(status)
     local dict = ngx.shared[SHM]
     if not dict then
         return
     end
     local suffix = ":" .. ngx.time()
-    local status = ngx.var.status or "0"
+    status = status or ngx.var.status or "0"
 
     -- Only the worker-0 detector reads these (DETECT_LAG behind), so buffering is safe.
     sec_counters:incr("s:flood" .. suffix, 1)

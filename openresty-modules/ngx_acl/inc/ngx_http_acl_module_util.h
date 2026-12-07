@@ -33,6 +33,7 @@ ngx_int_t check_http_request_method_in_str(ngx_http_request_t* r, char * str_val
 ngx_int_t ngx_http_acl_str_split(ngx_pool_t * pool, ngx_str_t* str, u_char sep, size_t max_len, UT_array** array);
 
 ngx_int_t parse_request_frequency_value(char * str, request_freq_t * req_freq_p);
+ngx_int_t parse_burst_frequency_value(char * str, burst_freq_t * burst_freq_p);
 
 ngx_int_t parse_response_code(char * str, int * code);
 

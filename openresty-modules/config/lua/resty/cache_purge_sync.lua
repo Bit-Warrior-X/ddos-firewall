@@ -588,6 +588,7 @@ function _M.start_subscriber(premature)
         return
     end
 
+    local leader = require "resty.leader"
     local backoff = 1
     local pattern = "__keyevent@" .. REDIS_DB .. "__:*"
 
@@ -595,19 +596,21 @@ function _M.start_subscriber(premature)
         local red, err = get_redis(2000)
         if not red then
             log_err("subscriber redis connect failed: ", tostring(err))
-            ngx.sleep(backoff)
+            leader.sleep(backoff)
             backoff = math.min(backoff * 2, 30)
             goto continue
         end
 
+        -- Short timeout before any command: a hung Redis must not hold an
+        -- exiting worker for the 2 s connect timeout per command.
+        red:set_timeout(leader.SUB_READ_TIMEOUT)
         ensure_keyspace_notifications(red)
-        red:set_timeout(5000)
 
         local ok_sub, sub_err = red:psubscribe(pattern)
         if not ok_sub then
             log_err("psubscribe failed: ", tostring(sub_err))
             pcall(red.close, red)
-            ngx.sleep(backoff)
+            leader.sleep(backoff)
             backoff = math.min(backoff * 2, 30)
             goto continue
         end
@@ -632,17 +635,13 @@ function _M.start_subscriber(premature)
             end
         end
 
-        pcall(function()
-            pcall(red.punsubscribe, red, pattern)
-            pcall(red.quit, red)
-            pcall(red.close, red)
-        end)
+        -- Just close: Redis drops the subscription with the connection, and
+        -- PUNSUBSCRIBE/QUIT on a hung server would each wait a read timeout.
+        pcall(red.close, red)
 
-        if ngx.worker.exiting() then
+        if not leader.sleep(backoff) then
             break
         end
-
-        ngx.sleep(backoff)
         backoff = math.min(backoff * 2, 30)
         ::continue::
     end

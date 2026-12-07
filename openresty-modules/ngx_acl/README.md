@@ -121,6 +121,7 @@ To describe not command, it can be described like below:
 | `Header` | `Content-Type` | `is in`, `is not in`, `contains`, `does not contain` | `value1, value2, value3` |
 | `Request Frequency` | `-` | `>`, `<`, `>=`, `<=` | `10times/60s` |
 | `Response Frequency` | `404` | `>`, `<`, `>=`, `<=` | `10times/60s` |
+| `Burst Frequency` | `-` | `-` | `20/50` (burst/rate per second: at most rate*k+burst requests in any k s, k=1..10) |
 | `AS Num` | `-` | `is in`, `is not in`, `>`, `<`, `>=`, `<=` | `3252` |
 
 #### Possible operators are:

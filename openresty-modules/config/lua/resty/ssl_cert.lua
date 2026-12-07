@@ -326,19 +326,19 @@ local function subscribe_loop()
         local red, err = get_redis(2000)
         if not red then
             ngx.log(ngx.ERR, "ssl_cert: subscriber redis failed: ", tostring(err))
-            ngx.sleep(backoff)
+            leader.sleep(backoff)
             backoff = math.min(backoff * 2, 10)
             goto continue
         end
 
         do
-            red:set_timeout(5000)
+            red:set_timeout(leader.SUB_READ_TIMEOUT)
             local patterns = notification_patterns(red)
             local ok_sub, sub_err = red:subscribe("ssl:updates")
             if not ok_sub then
                 ngx.log(ngx.ERR, "ssl_cert: subscribe failed: ", tostring(sub_err))
                 pcall(red.close, red)
-                ngx.sleep(backoff)
+                leader.sleep(backoff)
                 backoff = math.min(backoff * 2, 10)
                 goto continue
             end
@@ -379,10 +379,9 @@ local function subscribe_loop()
             pcall(red.close, red)
         end
 
-        if ngx.worker.exiting() then
+        if not leader.sleep(backoff) then
             break
         end
-        ngx.sleep(backoff)
         backoff = math.min(backoff * 2, 10)
         ::continue::
     end

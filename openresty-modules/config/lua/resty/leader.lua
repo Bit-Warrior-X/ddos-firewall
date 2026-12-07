@@ -41,6 +41,30 @@ function _M.release(name)
     end
 end
 
+-- Read timeout for long-lived SUBSCRIBE connections. A timer blocked in a
+-- cosocket read (or in ngx.sleep) is not cancelable: a gracefully exiting
+-- worker waits for it. A timeout is not an error for pubsub, just a chance
+-- to check ngx.worker.exiting(), so keep it short.
+_M.SUB_READ_TIMEOUT = 1000
+
+local SLEEP_SLICE = 0.5
+
+--- ngx.sleep(secs) that wakes at least every SLEEP_SLICE seconds and stops
+--- early once the worker is exiting (reconnect back-offs run up to 30 s).
+--- Returns false if the worker is exiting.
+function _M.sleep(secs)
+    local exiting = ngx.worker.exiting
+    while secs > 0 do
+        if exiting() then
+            return false
+        end
+        local s = secs < SLEEP_SLICE and secs or SLEEP_SLICE
+        ngx.sleep(s)
+        secs = secs - s
+    end
+    return not exiting()
+end
+
 --- Run fn() every `interval` seconds in exactly one worker. Every worker ticks;
 --- only the leader calls fn. A dead leader is replaced within ttl + interval.
 function _M.every(name, interval, fn, first_delay)

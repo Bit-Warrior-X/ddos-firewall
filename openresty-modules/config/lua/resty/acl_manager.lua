@@ -13,7 +13,6 @@ local DEBUG     = ngx.DEBUG
 local timer_at  = ngx.timer.at
 local worker    = ngx.worker
 local shared    = ngx.shared
-local sleep     = ngx.sleep
 local null      = ngx.null
 local unpack    = unpack or table.unpack
 
@@ -26,7 +25,7 @@ local REDIS_SOCK = "unix:/tmp/redis.sock"
 -- acl_init_state version and the site_resolver map/neg-cache epoch), and
 -- apply_to_engine reads rules from shm, so the other workers need no copy.
 local SUB_LEADER = "acl_subscriber"
-local SUB_TTL = 15   -- > read timeout (5s): renewed after every read
+local SUB_TTL = 15   -- > read timeout and max back-off: renewed after every read
 local SUB_TICK = 5   -- how often a non-leader checks for a vacant leadership
 -- Exact keyevent channels instead of PSUBSCRIBE __keyevent@0__:*: Redis then
 -- only delivers the four events the handler used (no glob match per event,
@@ -462,7 +461,7 @@ local function subscribe_once()
         return false
     end
 
-    pcall(function() red:set_timeout(5000) end)
+    pcall(function() red:set_timeout(leader.SUB_READ_TIMEOUT) end)
 
     local ok_sub, perr1 = red:subscribe("acl:updates")
     if not ok_sub then
@@ -525,11 +524,11 @@ local function subscriber_loop(premature)
         elseif subscribed then
             backoff = 1
         end
-        if worker.exiting() then
+        -- Exit-aware: a plain ngx.sleep would hold a gracefully exiting worker.
+        if not leader.sleep(backoff) then
             break
         end
-        sleep(backoff)
-        backoff = math.min(backoff * 2, 30)
+        backoff = math.min(backoff * 2, 10)
     end
 
     subscribing = false

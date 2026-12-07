@@ -193,7 +193,7 @@ typedef struct vm_code_s {
 
 
 
-#define FIELD_COUNT 12
+#define FIELD_COUNT 13
 #define OPERATOR_COUNT 12
 
 typedef enum field_s {
@@ -209,6 +209,7 @@ typedef enum field_s {
     Field_Request_Frequency,
     Field_ASN,
     Field_Response_Frequency,
+    Field_Burst_Frequency,          /* ["Burst Frequency","-","-","<burst>/<rate>"] (angelos secondfreqlimit) */
     Field_Unknown,
 } field_e;
 
@@ -386,6 +387,15 @@ typedef struct request_freq_s {
     int                                  count;
     int                                  duration;
 } request_freq_t;
+
+/* "Burst Frequency" value "<burst>/<rate>": an IP may send at most
+ * rate * k + burst requests in any k consecutive seconds, k = 1..ACL_BURST_WINDOW. */
+typedef struct burst_freq_s {
+    int                                  burst;
+    int                                  rate;
+} burst_freq_t;
+
+#define ACL_BURST_WINDOW 10
 
 typedef struct ngx_http_acl_loc_conf_s {
     ngx_int_t                            acl;

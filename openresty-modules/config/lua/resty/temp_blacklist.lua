@@ -6,6 +6,7 @@
 local redis = require "resty.redis"
 local cjson = require "cjson.safe"
 local site_resolver = require "resty.site_resolver"
+local leader = require "resty.leader"
 local lrucache = require "resty.lrucache"
 local ngx = ngx
 
@@ -17,6 +18,13 @@ local CHANNEL_ADDED = "temporaryblacklist:added"
 local SYNC_INTERVAL = 30
 local SYNC_SCAN_COUNT = 1000
 local SYNC_MGET_BATCH = 200
+-- One subscriber per instance (resty.leader): on_entry_added only writes the
+-- shared dict, so a subscriber per worker did the same work N times.
+local SUB_LEADER = "temp_blacklist_sub"
+local SUB_TTL = 15
+local SUB_TICK = 5
+local SUB_MAX_BACKOFF = 10   -- < SUB_TTL, so a backing-off leader keeps its lease
+local subscribing = false
 -- Decoded rule lists per worker, keyed by the raw shm string (an update
 -- writes a new string, so stale entries simply stop being hit).
 local RULES_CACHE_SIZE = 10000
@@ -346,35 +354,34 @@ local function sync_loop(premature)
     end
 end
 
-function _M.start_subscriber(premature)
-    if premature or ngx.worker.exiting() then
-        return
-    end
-
+local function subscribe_loop()
+    local exiting = ngx.worker.exiting
     local backoff = 1
-    while not ngx.worker.exiting() do
+    while not exiting() and leader.hold(SUB_LEADER, SUB_TTL) do
         local red, err = get_redis(2000)
         if not red then
             ngx.log(ngx.ERR, "temp_blacklist: subscriber redis connect failed: ", tostring(err))
-            ngx.sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
+            leader.sleep(backoff)
+            backoff = math.min(backoff * 2, SUB_MAX_BACKOFF)
             goto continue
         end
 
-        red:set_timeout(5000)
-        local ok_sub, sub_err = red:subscribe(CHANNEL_ADDED)
-        if not ok_sub then
-            ngx.log(ngx.ERR, "temp_blacklist: subscribe failed: ", tostring(sub_err))
-            pcall(red.close, red)
-            ngx.sleep(backoff)
-            backoff = math.min(backoff * 2, 30)
-            goto continue
+        red:set_timeout(leader.SUB_READ_TIMEOUT)
+        do
+            local ok_sub, sub_err = red:subscribe(CHANNEL_ADDED)
+            if not ok_sub then
+                ngx.log(ngx.ERR, "temp_blacklist: subscribe failed: ", tostring(sub_err))
+                pcall(red.close, red)
+                leader.sleep(backoff)
+                backoff = math.min(backoff * 2, SUB_MAX_BACKOFF)
+                goto continue
+            end
         end
 
         backoff = 1
         ngx.log(ngx.INFO, "temp_blacklist: subscribed to ", CHANNEL_ADDED)
 
-        while not ngx.worker.exiting() do
+        while not exiting() do
             local msg, read_err = red:read_reply()
             if not msg then
                 if read_err ~= "timeout" then
@@ -390,26 +397,62 @@ function _M.start_subscriber(premature)
                     end
                 end
             end
+            if not leader.hold(SUB_LEADER, SUB_TTL) then
+                break
+            end
         end
 
-        pcall(function()
-            pcall(red.unsubscribe, red, CHANNEL_ADDED)
-            pcall(red.quit, red)
-            pcall(red.close, red)
-        end)
+        -- A subscribed connection cannot go back to the pool: just close it.
+        pcall(red.close, red)
 
-        if ngx.worker.exiting() then
+        if not leader.sleep(backoff) then
             break
         end
-
-        ngx.sleep(backoff)
-        backoff = math.min(backoff * 2, 30)
+        backoff = math.min(backoff * 2, SUB_MAX_BACKOFF)
         ::continue::
     end
 end
 
+function _M.start_subscriber(premature)
+    if premature or ngx.worker.exiting() then
+        subscribing = false
+        leader.release(SUB_LEADER)
+        return
+    end
+    subscribing = true
+    local ok, err = pcall(subscribe_loop)
+    subscribing = false
+    if not ok then
+        ngx.log(ngx.ERR, "temp_blacklist: subscriber crashed: ", tostring(err))
+    end
+    leader.release(SUB_LEADER)
+end
+
+--- Every worker ticks; the one holding the lease runs the subscriber.
+local function subscriber_tick(premature)
+    if premature or ngx.worker.exiting() then
+        if not subscribing then
+            leader.release(SUB_LEADER)
+        end
+        return
+    end
+    if not subscribing and leader.hold(SUB_LEADER, SUB_TTL) then
+        subscribing = true
+        local ok, err = ngx.timer.at(0, _M.start_subscriber)
+        if not ok then
+            subscribing = false
+            leader.release(SUB_LEADER)
+            ngx.log(ngx.ERR, "temp_blacklist: failed to start subscriber: ", tostring(err))
+        end
+    end
+    local ok, err = ngx.timer.at(SUB_TICK, subscriber_tick)
+    if not ok and not ngx.worker.exiting() then
+        ngx.log(ngx.ERR, "temp_blacklist: failed to reschedule subscriber tick: ", tostring(err))
+    end
+end
+
 function _M.start()
-    local ok, err = ngx.timer.at(0, _M.start_subscriber)
+    local ok, err = ngx.timer.at(0, subscriber_tick)
     if not ok then
         ngx.log(ngx.ERR, "temp_blacklist: failed to start subscriber: ", tostring(err))
     end

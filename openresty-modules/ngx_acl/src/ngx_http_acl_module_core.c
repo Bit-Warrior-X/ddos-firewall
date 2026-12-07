@@ -1157,6 +1157,82 @@ static ngx_int_t ngx_http_acl_handler_check_request_freq(ngx_http_request_t* r, 
     return ret_value;
 }
 
+/*
+ * "Burst Frequency" "<burst>/<rate>" (angelos secondfreqlimit): true when this
+ * request would exceed the limit, i.e. when the client IP already sent
+ * rate * k + burst allowed requests in the last k seconds (the current
+ * second included) for some k = 1..ACL_BURST_WINDOW: a rate/s token bucket
+ * with burst headroom, on the per-IP per-second request history that Request
+ * Frequency rules use. As for those, every request that reached the ACL is in
+ * the history (it is recorded at the first ACL id), including requests this
+ * rule rejects, so a client stays blocked while it keeps exceeding the rate.
+ * Buckets are calendar seconds: a 1 s span across a second edge can pass up
+ * to 2 * rate + burst (the k = 2 check).
+ */
+static ngx_int_t ngx_http_acl_handler_check_burst_freq(ngx_http_request_t* r, comparative_expression_t * exp_node) {
+    if (r == NULL || exp_node == NULL || r->connection == NULL || r->connection->log == NULL) {
+        return NGX_HTTP_ACL_FALSE;
+    }
+
+    ngx_int_t ret_value = NGX_HTTP_ACL_FALSE;
+    ngx_http_acl_main_conf_t* main_conf = NULL;
+    ngx_http_acl_get_ctx_and_conf(r, &main_conf, NULL);
+    if (main_conf == NULL) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "ngx_acl_error: Failed to get loc");
+        return ret_value;
+    }
+
+    burst_freq_t burst_freq;
+    if (parse_burst_frequency_value(exp_node->exp_str, &burst_freq) != NGX_HTTP_ACL_SUCCESS) {
+        return NGX_HTTP_ACL_FAIL;
+    }
+
+    inx_addr_t inx_addr;
+    ngx_memset(&inx_addr, 0, sizeof(inx_addr_t));
+    if (r->connection->sockaddr->sa_family == AF_INET) {
+        struct sockaddr_in* s_addr_in = (struct sockaddr_in*)(r->connection->sockaddr);
+        ngx_memcpy(&(inx_addr.ipv4), &(s_addr_in->sin_addr), sizeof(struct in_addr));
+    }
+#if (NGX_HAVE_INET6)
+    else if (r->connection->sockaddr->sa_family == AF_INET6) {
+        struct sockaddr_in6* s_addr_in6 = (struct sockaddr_in6*)(r->connection->sockaddr);
+        ngx_memcpy(&(inx_addr.ipv6), &(s_addr_in6->sin6_addr), sizeof(struct in6_addr));
+    }
+#endif
+
+    ngx_slab_pool_t  *shpool = (ngx_slab_pool_t *) main_conf->shm_zone_cc_req_deny->shm.addr;
+    ngx_shmtx_lock(&shpool->mutex);
+
+    lru_cache_find_result_t found = lru_cache_find(main_conf->ip_access_statistics, &inx_addr, sizeof(inx_addr_t));
+    if (found.status == NGX_HTTP_ACL_KEY_EXISTS && *found.data != NULL) {
+        ip_statis_t *statis = *found.data;
+        if (statis->ip_statis_type == IP_STATIS_REQUEST && statis->u.req_time_rec != NULL) {
+            time_t now = ngx_time();
+            ngx_int_t seen = 0;
+            time_node_t *node = statis->u.req_time_rec->tail;
+            /* Nodes are per second, newest at the tail. For each k, the
+             * requests of the last k seconds are the nodes with
+             * now - time < k. */
+            for (ngx_int_t k = 1; k <= ACL_BURST_WINDOW && ret_value == NGX_HTTP_ACL_FALSE; k++) {
+                while (node != NULL && now - node->time < k) {
+                    seen += node->count;
+                    node = node->prev;
+                }
+                if (seen >= (ngx_int_t) burst_freq.rate * k + burst_freq.burst) {
+                    ret_value = NGX_HTTP_ACL_TRUE;
+                }
+                if (node == NULL) {
+                    break;
+                }
+            }
+        }
+    }
+
+    ngx_shmtx_unlock(&shpool->mutex);
+    ngx_http_acl_dpf(r, "The burst frequency compare is fully completed with %d.", ret_value);
+    return ret_value;
+}
+
 static ngx_int_t ngx_http_acl_handler_check_asn(ngx_http_request_t* r, comparative_expression_t * exp_node) {
     if (r == NULL || exp_node == NULL || r->connection == NULL || r->connection->log == NULL) {
         return NGX_HTTP_ACL_FALSE;
@@ -1640,6 +1716,9 @@ static ngx_int_t ngx_http_acl_calc_comparative_expression(ngx_http_request_t* r,
             break;
         case Field_Response_Frequency:
             result = ngx_http_acl_handler_check_response_freq(r, exp_node);
+            break;
+        case Field_Burst_Frequency:
+            result = ngx_http_acl_handler_check_burst_freq(r, exp_node);
             break;
         default:
             break;

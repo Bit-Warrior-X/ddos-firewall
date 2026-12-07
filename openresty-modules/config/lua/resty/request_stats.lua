@@ -1,6 +1,11 @@
 local ngx = ngx
 local site_resolver = require "resty.site_resolver"
 local counter_buffer = require "resty.counter_buffer"
+-- Optional (it was pcall(require)'d on every request): resolved once.
+local ok_geo, geo_lookup = pcall(require, "resty.geo_lookup")
+if not (ok_geo and type(geo_lookup) == "table" and geo_lookup.get) then
+    geo_lookup = nil
+end
 
 local _M = { _VERSION = "1.4.0" }
 
@@ -267,10 +272,25 @@ function _M.current_site_id()
     return sid
 end
 
+-- "s:<sid>:<name>" per (sid, name): saves building (hashing, interning) the
+-- per-site key for each of the ~15 counters a request bumps. Bounded by
+-- sites x counter names; rebuilt with the per-bucket admission cache.
+local site_keys, site_keys_bucket = {}, nil
+
 local function incr(_, sid, name, n)
     n = n or 1
     counters:incr(name, n)
-    counters:incr("s:" .. sid .. ":" .. name, n)
+    local keys = site_keys[sid]
+    if not keys then
+        keys = {}
+        site_keys[sid] = keys
+    end
+    local key = keys[name]
+    if not key then
+        key = "s:" .. sid .. ":" .. name
+        keys[name] = key
+    end
+    counters:incr(key, n)
 end
 
 local function log_origin(stats_cache, sid)
@@ -307,6 +327,9 @@ function _M.log_response()
     local domain = request_domain()
 
     local bucket = current_bucket()
+    if bucket ~= site_keys_bucket then
+        site_keys, site_keys_bucket = {}, bucket
+    end
 
     local response_size = tonumber(ngx.var.bytes_sent) or 0
     incr(stats_cache, sid, "traffic_l7_tx", response_size)
@@ -425,8 +448,7 @@ function _M.track_request()
     bounded_incr(stats_cache, "ua_req_count:", sid, ua, 1, bucket)
 
     local country, isp = "-", "-"
-    local ok_geo, geo_lookup = pcall(require, "resty.geo_lookup")
-    if ok_geo and geo_lookup and geo_lookup.get then
+    if geo_lookup then
         local c, _, i = geo_lookup.get(ip)
         country = c or "-"
         isp = i or "-"

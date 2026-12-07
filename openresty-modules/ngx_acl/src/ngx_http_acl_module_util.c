@@ -10,7 +10,7 @@ ngx_int_t parse_comparative_expression(mem_pool_t * pool, char * exp_str, compar
 
 
 /*---------------------------- Definition of global variables ---------------------------------*/
-static char field_str[FIELD_COUNT][20] = {"Cookie", "Geo", "IP", "Referer", "RequestMethod", "URI Path", "URI Query String", "UserAgent", "Header", "Request Frequency", "AS Num", "Response Frequency"};
+static char field_str[FIELD_COUNT][20] = {"Cookie", "Geo", "IP", "Referer", "RequestMethod", "URI Path", "URI Query String", "UserAgent", "Header", "Request Frequency", "AS Num", "Response Frequency", "Burst Frequency"};
 static char operator_str[OPERATOR_COUNT][20] = {"equals", "contains", "is in", "does not equals", "does not contain", "is not in", ">", ">=", "<", "<=", "==", "regex"};
 
 /*---------------------------- Definition of functions ---------------------------------------*/
@@ -129,6 +129,11 @@ ngx_int_t parse_comparative_expression(mem_pool_t *pool, char * exp_str, compara
                 break;
             }
         }
+        /* Burst Frequency carries no operator ("-"): the node is true when
+         * the request exceeds the limit. */
+        if (filed_type == Field_Burst_Frequency && length == 1 && temp[0] == '-') {
+            operator_type = Operator_bigger;
+        }
         if (operator_type == Operator_Unknown) {
             ngx_log_error(NGX_LOG_ERR, log, 0, "ngx_http_acl : Failed to get correct operator from exp string.");
             goto fail_parse_comparative_expression;
@@ -153,6 +158,14 @@ ngx_int_t parse_comparative_expression(mem_pool_t *pool, char * exp_str, compara
         }
         ngx_cpystrn((u_char*)value, (u_char*)token, length + 1);
         ngx_log_debug(NGX_LOG_DEBUG_CORE, log, 0, "ngx_http_acl : value is '%s'\n", value);
+    }
+
+    if (filed_type == Field_Burst_Frequency) {
+        burst_freq_t burst_freq;
+        if (parse_burst_frequency_value(value, &burst_freq) != NGX_HTTP_ACL_SUCCESS) {
+            ngx_log_error(NGX_LOG_ERR, log, 0, "ngx_http_acl : Invalid Burst Frequency value '%s' (expected <burst>/<rate>).", value);
+            goto fail_parse_comparative_expression;
+        }
     }
 
     exp_node->exp_str = value;
@@ -1475,6 +1488,30 @@ ngx_int_t parse_request_frequency_value(char *str, request_freq_t *req_freq_p) {
 }
 
 
+/* "<burst>/<rate>", e.g. "20/50": burst >= 0, rate > 0 (requests/second). */
+ngx_int_t parse_burst_frequency_value(char *str, burst_freq_t *burst_freq_p) {
+    if (str == NULL || burst_freq_p == NULL) {
+        return NGX_HTTP_ACL_FAIL;
+    }
+
+    char *slash_ptr = strchr(str, '/');
+    if (slash_ptr == NULL || slash_ptr == str || slash_ptr[1] == '\0') {
+        return NGX_HTTP_ACL_FAIL;
+    }
+
+    ngx_int_t burst = ngx_atoi((u_char *) str, slash_ptr - str);
+    ngx_int_t rate = ngx_atoi((u_char *) slash_ptr + 1, ngx_strlen(slash_ptr + 1));
+    if (burst == NGX_ERROR || rate == NGX_ERROR || rate <= 0
+        || burst > 1000000 || rate > 1000000)
+    {
+        return NGX_HTTP_ACL_FAIL;
+    }
+
+    burst_freq_p->burst = (int) burst;
+    burst_freq_p->rate = (int) rate;
+    return NGX_HTTP_ACL_SUCCESS;
+}
+
 ngx_int_t parse_response_code(char * str, int * code)
 {
     int ret_code = 0;
@@ -1518,6 +1555,12 @@ ngx_int_t ngx_http_acl_get_max_request_freq_time(server_acl_rule_t * server_acl_
                         if (req_freq.duration > ret_value)
                             ret_value = req_freq.duration;
                     }
+                } else if (intermediate_node_p->type == ACL_RULE_TOKEN_NODE
+                    && intermediate_node_p->exp_node
+                    && intermediate_node_p->exp_node->field == Field_Burst_Frequency) {
+                    /* Burst rules read the same per-IP request history. */
+                    if (ACL_BURST_WINDOW > ret_value)
+                        ret_value = ACL_BURST_WINDOW;
                 }
             }
         }
