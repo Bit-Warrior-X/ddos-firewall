@@ -11,7 +11,11 @@
 #include <ebpf_firewall_log.h>
 #include <ebpf_firewall_config.h>
 #include <ebpf_firewall_core.h>
+#include <ebpf_firewall_utils.h>
 #include <math.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdlib.h>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -278,17 +282,16 @@ static void shadow_set_class_attack_flag(__u8 class, int active)
 static __u64 sum_det_val_percpu(const void *raw, size_t stride, int nr);
 
 /* Refresh STOMP vs HANDSHAKE primary from label overlay counters. */
-static void shadow_update_data_overlay(int det_class_fd, void *raw, size_t stride, int nr)
+/* det_all: det_class_totals keys 0..det_got-1 as read this sample, stride*nr each. */
+static void shadow_update_data_overlay(const void *det_all, int det_got, size_t stride, int nr)
 {
-    __u32 ck;
     __u64 cur_stomp = 0, cur_hs = 0;
+    size_t vb = stride * (size_t)nr;
 
-    ck = DET_CLASS_STOMP;
-    if (bpf_map_lookup_elem(det_class_fd, &ck, raw) == 0)
-        cur_stomp = sum_det_val_percpu(raw, stride, nr);
-    ck = DET_CLASS_HANDSHAKE;
-    if (bpf_map_lookup_elem(det_class_fd, &ck, raw) == 0)
-        cur_hs = sum_det_val_percpu(raw, stride, nr);
+    if (DET_CLASS_STOMP < det_got)
+        cur_stomp = sum_det_val_percpu((const char *)det_all + DET_CLASS_STOMP * vb, stride, nr);
+    if (DET_CLASS_HANDSHAKE < det_got)
+        cur_hs = sum_det_val_percpu((const char *)det_all + DET_CLASS_HANDSHAKE * vb, stride, nr);
 
     if (!label_have_prev) {
         label_prev_stomp = cur_stomp;
@@ -718,30 +721,58 @@ static int shadow_cusum_trip(const struct shadow_cell *cell, __u8 class, __u64 r
     return cell->cusum_pos >= h;
 }
 
-static __u64 read_sysfs_u64(const char *path)
+/* Layer-1 inputs are read every second: keep the files open and pread() from
+ * offset 0 (sysfs attributes and /proc/stat regenerate on every read at 0)
+ * instead of open/fstat/read/close each time. A missing file is retried once a
+ * minute, a failing fd is reopened. */
+struct l1_file { int fd; time_t retry_at; };
+#define L1_FILE_INIT { -1, 0 }
+
+static ssize_t l1_read(struct l1_file *lf, const char *path, char *buf, size_t cap)
 {
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    unsigned long long v = 0;
-    if (fscanf(f, "%llu", &v) != 1)
-        v = 0;
-    fclose(f);
-    return (__u64)v;
+    if (lf->fd < 0) {
+        time_t now = time(NULL);
+        if (now < lf->retry_at)
+            return -1;
+        lf->fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (lf->fd < 0) {
+            lf->retry_at = now + 60;
+            return -1;
+        }
+    }
+    ssize_t n = pread(lf->fd, buf, cap - 1, 0);
+    if (n < 0) {
+        close(lf->fd);
+        lf->fd = -1;
+        return -1;
+    }
+    buf[n] = '\0';
+    return n;
 }
+
+static __u64 read_sysfs_u64(struct l1_file *lf, const char *path)
+{
+    char buf[32];
+    if (l1_read(lf, path, buf, sizeof(buf)) <= 0)
+        return 0;
+    return (__u64)strtoull(buf, NULL, 10);
+}
+
+static struct l1_file l1_missed = L1_FILE_INIT, l1_nobuf = L1_FILE_INIT,
+                      l1_fifo = L1_FILE_INIT, l1_stat = L1_FILE_INIT;
 
 /* Layer-1: sustained NIC drop counters or softirq pressure → force host mode 3. */
 static int shadow_layer1_pressure(void)
 {
     char path[256];
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_missed_errors", ifname);
-    __u64 missed = read_sysfs_u64(path);
+    __u64 missed = read_sysfs_u64(&l1_missed, path);
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_no_buffer_count", ifname);
-    __u64 nobuf = read_sysfs_u64(path);
+    __u64 nobuf = read_sysfs_u64(&l1_nobuf, path);
     /* Some drivers use rx_fifo_errors instead of rx_no_buffer_count. */
     if (nobuf == 0) {
         snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_fifo_errors", ifname);
-        nobuf = read_sysfs_u64(path);
+        nobuf = read_sysfs_u64(&l1_fifo, path);
     }
 
     int nic_hot = 0;
@@ -760,10 +791,9 @@ static int shadow_layer1_pressure(void)
 
     /* Softirq share from /proc/stat aggregate. */
     int soft_hot = 0;
-    FILE *sf = fopen("/proc/stat", "r");
-    if (sf) {
-        char line[512];
-        if (fgets(line, sizeof(line), sf)) {
+    char line[512];
+    if (l1_read(&l1_stat, "/proc/stat", line, sizeof(line)) > 0) {
+        {
             unsigned long long user, nice, sys, idle, iow, irq, sirq;
             if (sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu",
                        &user, &nice, &sys, &idle, &iow, &irq, &sirq) >= 7) {
@@ -787,7 +817,6 @@ static int shadow_layer1_pressure(void)
                 prev_cpu_total = total;
             }
         }
-        fclose(sf);
     }
 
     return nic_hot || soft_hot;
@@ -1025,6 +1054,46 @@ static void mode_empty_refresh(int mode_fd)
         mode_empty_write(1);
 }
 
+/* Keys this thread has written to mitigation_mode and not deleted since. As the
+ * only writer, a key absent here cannot be in the map, so the per-sample
+ * MODE_OFF delete for every Normal cell (15+ failing syscalls a second when idle)
+ * is skipped. LRU eviction or a kernel-side delete only leave a stale key here,
+ * which costs one ENOENT delete. If the set fills, deletes are always issued. */
+#define MODE_LIVE_SLOTS 4096   /* power of two; >= SHADOW_DST_SLOTS + host classes */
+struct mode_live_slot { __u32 dst; __u8 class; __u8 state; /* 0 empty 1 live 2 tomb */ };
+static struct mode_live_slot mode_live[MODE_LIVE_SLOTS];
+static int mode_live_full;
+
+static struct mode_live_slot *mode_live_find(__u32 dst, __u8 class, int insert)
+{
+    unsigned h = ((dst * 2654435761u) ^ ((unsigned)class * 0x9e3779b9u)) & (MODE_LIVE_SLOTS - 1);
+    struct mode_live_slot *tomb = NULL;
+    for (unsigned i = 0; i < MODE_LIVE_SLOTS; i++) {
+        struct mode_live_slot *e = &mode_live[(h + i) & (MODE_LIVE_SLOTS - 1)];
+        if (e->state == 0) {
+            if (!insert)
+                return NULL;
+            e = tomb ? tomb : e;
+            e->dst = dst; e->class = class; e->state = 1;
+            return e;
+        }
+        if (e->state == 2) {
+            if (!tomb)
+                tomb = e;
+            continue;
+        }
+        if (e->dst == dst && e->class == class)
+            return e;
+    }
+    if (insert && tomb) {
+        tomb->dst = dst; tomb->class = class; tomb->state = 1;
+        return tomb;
+    }
+    if (insert)
+        mode_live_full = 1;
+    return NULL;
+}
+
 /* Publish mitigation mode for XDP (watchdog refresh every sample). */
 static void publish_mode(int mode_fd, __u32 dst, __u8 class,
                          const struct shadow_cell *cell, __u8 incident,
@@ -1039,7 +1108,12 @@ static void publish_mode(int mode_fd, __u32 dst, __u8 class,
     if (incident && mode < MODE_DROP_INVALID)
         mode = MODE_DROP_INVALID;
     if (mode == MODE_OFF) {
+        struct mode_live_slot *e = mode_live_find(dst, class, 0);
+        if (!e && !mode_live_full)
+            return;             /* never written, or already deleted */
         bpf_map_delete_elem(mode_fd, &k);
+        if (e)
+            e->state = 2;
         return;
     }
     struct mode_val v = {0};
@@ -1052,6 +1126,7 @@ static void publish_mode(int mode_fd, __u32 dst, __u8 class,
         if (mode_empty_val)
             return; /* XDP would not look: do not install an entry it ignores */
     }
+    mode_live_find(dst, class, 1);   /* before the write: never miss a live key */
     bpf_map_update_elem(mode_fd, &k, &v, BPF_ANY);
 }
 
@@ -1126,7 +1201,16 @@ static void publish_class_limits(int lim_fd, __u8 class, const struct shadow_cel
     }
     lim.socket_src_cap = 1000;      /* source_concurrent_cap */
     lim.socket_prefix24_cap = 20000; /* prefix24_concurrent_cap */
-    bpf_map_update_elem(lim_fd, &key, &lim, BPF_ANY);
+    /* Only this thread writes mode_limits: rewrite a class only when its limits
+     * change (once a second per class before, even when idle). */
+    static struct mode_limits lim_last[DET_CLASS_MAX];
+    static __u8 lim_valid[DET_CLASS_MAX];
+    if (lim_valid[class] && memcmp(&lim_last[class], &lim, sizeof(lim)) == 0)
+        return;
+    if (bpf_map_update_elem(lim_fd, &key, &lim, BPF_ANY) == 0) {
+        lim_last[class] = lim;
+        lim_valid[class] = 1;
+    }
 }
 
 static __u64 sum_det_val_percpu(const void *raw, size_t stride, int nr)
@@ -1201,8 +1285,14 @@ static void *shadow_worker(void *arg)
     size_t stride = shadow_percpu_stride(sizeof(struct det_val));
     void *raw = calloc((size_t)nr, stride);
     size_t inv_stride = shadow_percpu_stride(sizeof(__u64));
-    void *inv_raw = calloc((size_t)nr, inv_stride);
-    if (!raw)
+    /* One batched read per sample for each small per-CPU array (det_class_totals,
+     * invalid_totals, valid_pass_reasons) instead of one syscall per key. */
+    size_t det_vb = stride * (size_t)nr;
+    size_t inv_vb = inv_stride * (size_t)nr;
+    void *det_all = calloc(DET_CLASS_MAX, det_vb);
+    void *inv_raw = calloc(INVALID_REASON_MAX > PASS_REASON_MAX ? INVALID_REASON_MAX
+                                                                : PASS_REASON_MAX, inv_vb);
+    if (!raw || !det_all)
         return NULL;
     /* Batch walk buffers: per-CPU values are stride * nr per entry. */
     struct det_key *bkeys = calloc(SHADOW_WALK_BUDGET, sizeof(*bkeys));
@@ -1251,12 +1341,12 @@ static void *shadow_worker(void *arg)
                 shadow_episode_open = 1;
 
         if (pass_fd >= 0 && inv_raw) {
-            for (__u32 r = 0; r < PASS_REASON_MAX; r++) {
+            int got = bpf_array_read_n(pass_fd, PASS_REASON_MAX, inv_raw, inv_vb);
+            for (__u32 r = 0; r < (__u32)got; r++) {
                 __u64 sum = 0;
-                if (bpf_map_lookup_elem(pass_fd, &r, inv_raw) != 0)
-                    continue;
+                const char *v = (const char *)inv_raw + r * inv_vb;
                 for (int cpu = 0; cpu < nr; cpu++)
-                    sum += *(const __u64 *)((const char *)inv_raw + cpu * inv_stride);
+                    sum += *(const __u64 *)(v + cpu * inv_stride);
                 pass_rate[r] = (pass_have_prev && sum >= pass_prev[r]) ? sum - pass_prev[r] : 0;
                 pass_prev[r] = sum;
             }
@@ -1269,13 +1359,11 @@ static void *shadow_worker(void *arg)
         int invalid_force = 0;
         if (invalid_fd >= 0 && inv_raw) {
             __u64 inv_sum = 0;
-            for (__u32 r = 0; r < INVALID_REASON_MAX; r++) {
-                if (bpf_map_lookup_elem(invalid_fd, &r, inv_raw) != 0)
-                    continue;
-                for (int cpu = 0; cpu < nr; cpu++) {
-                    const __u64 *p = (const __u64 *)((const char *)inv_raw + cpu * inv_stride);
-                    inv_sum += *p;
-                }
+            int got = bpf_array_read_n(invalid_fd, INVALID_REASON_MAX, inv_raw, inv_vb);
+            for (__u32 r = 0; r < (__u32)got; r++) {
+                const char *v = (const char *)inv_raw + r * inv_vb;
+                for (int cpu = 0; cpu < nr; cpu++)
+                    inv_sum += *(const __u64 *)(v + cpu * inv_stride);
             }
             if (host_invalid_have_prev)
                 invalid_rate = (inv_sum >= host_invalid_prev) ?
@@ -1286,14 +1374,15 @@ static void *shadow_worker(void *arg)
         }
 
         /* STOMP vs HANDSHAKE label majority — before DATA transitions fire alerts. */
-        shadow_update_data_overlay(det_class_fd, raw, stride, nr);
+        int det_got = bpf_array_read_n(det_class_fd, DET_CLASS_MAX, det_all, det_vb);
+        shadow_update_data_overlay(det_all, det_got, stride, nr);
 
         /* --- Host-wide per exclusive class --- */
         __u32 attacks = 0;
         for (__u32 c = 0; c < DET_CLASS_EXCLUSIVE_MAX; c++) {
-            if (bpf_map_lookup_elem(det_class_fd, &c, raw) != 0)
+            if ((int)c >= det_got)
                 continue;
-            __u64 cur = sum_det_val_percpu(raw, stride, nr);
+            __u64 cur = sum_det_val_percpu((const char *)det_all + c * det_vb, stride, nr);
             struct shadow_cell *cell = &host_cells[c];
             __u64 rate = 0;
             if (cell->have_prev) {
@@ -1493,8 +1582,20 @@ static void *shadow_worker(void *arg)
             atk->frag_attack = SHADOW_ATK(DET_CLASS_FRAG);
             atk->other_attack = SHADOW_ATK(DET_CLASS_OTHER);
 #undef SHADOW_ATK
-            __u32 bkey = 0;
-            bpf_map_update_elem(bss_fd, &bkey, &global_fw_config, BPF_ANY);
+            /* .bss is only ever written from global_fw_config (under fw_cfg_lock),
+             * and the kernel never writes it: when the struct is byte-identical to
+             * what this loop last pushed, the map already holds it. Push on any
+             * change (from here or another thread), and every 30 samples anyway. */
+            static struct global_firewall_config bss_last;
+            static __u64 bss_last_sample;
+            if (bss_last_sample == 0 || sample_index - bss_last_sample >= 30 ||
+                memcmp(&bss_last, &global_fw_config, sizeof(bss_last)) != 0) {
+                __u32 bkey = 0;
+                if (bpf_map_update_elem(bss_fd, &bkey, &global_fw_config, BPF_ANY) == 0) {
+                    bss_last = global_fw_config;
+                    bss_last_sample = sample_index;
+                }
+            }
             pthread_mutex_unlock(&fw_cfg_lock);
         }
 
@@ -1605,6 +1706,7 @@ static void *shadow_worker(void *arg)
     }
 
     free(raw);
+    free(det_all);
     free(inv_raw);
     free(bkeys);
     free(bvals);

@@ -439,7 +439,7 @@ static void init_fifo_sender_worker_once(void)
 
     memset(&api_parser_sock_addr, 0, sizeof(api_parser_sock_addr));
     api_parser_sock_addr.sun_family = AF_UNIX;
-    strncpy(api_parser_sock_addr.sun_path, API_PARSER_UNIX_DGRAM_PATH,
+    strncpy(api_parser_sock_addr.sun_path, ebpf_api_parser_sock_path(),
             sizeof(api_parser_sock_addr.sun_path) - 1);
 
     /*
@@ -621,6 +621,7 @@ static void * global_attack_check_worker(void * arg) {
     __u64 *values = calloc((size_t)nr, sizeof(__u64));
     void *raw = NULL;
     void *det_raw = NULL;
+    __u64 *inv_all = NULL;
 
     if (!values)
         goto cleanup; 
@@ -743,8 +744,10 @@ static void * global_attack_check_worker(void * arg) {
 
     size_t det_stride = bpf_percpu_stride(sizeof(struct det_val));
     size_t det_buf_sz = det_stride * (size_t)nr;
-    det_raw = calloc(1, det_buf_sz);
-    if (!det_raw)
+    /* All det_class_totals / invalid_totals keys, one batched read each per tick. */
+    det_raw = calloc(DET_CLASS_MAX, det_buf_sz);
+    inv_all = calloc(INVALID_REASON_MAX, sizeof(__u64) * (size_t)nr);
+    if (!det_raw || !inv_all)
         goto cleanup;
 
     while (!exiting) {
@@ -1068,22 +1071,22 @@ skip_classic_protection:
         /* Phase 1: host-wide {class,invalid} totals (monotonic deltas). */
         {
             struct det_snapshot cur = {0};
-            for (__u32 c = 0; c < DET_CLASS_MAX; c++) {
-                if (bpf_map_lookup_elem(det_class_totals_fd, &c, det_raw) != 0)
-                    continue;
+            int det_got = bpf_array_read_n(det_class_totals_fd, DET_CLASS_MAX,
+                                           det_raw, det_buf_sz);
+            for (__u32 c = 0; c < (__u32)det_got; c++) {
+                const char *v = (const char *)det_raw + c * det_buf_sz;
                 for (int cpu = 0; cpu < nr; cpu++) {
                     const struct det_val *p =
-                        (const struct det_val *)((const char *)det_raw + cpu * det_stride);
+                        (const struct det_val *)(v + cpu * det_stride);
                     cur.class_pkts[c] += p->pkts;
                     cur.class_bytes[c] += p->bytes;
                 }
             }
-            for (__u32 r = 0; r < INVALID_REASON_MAX; r++) {
-                if (bpf_map_lookup_elem(invalid_totals_fd, &r, values) != 0)
-                    continue;
+            int inv_got = bpf_array_read_n(invalid_totals_fd, INVALID_REASON_MAX, inv_all,
+                                           sizeof(__u64) * (size_t)nr);
+            for (__u32 r = 0; r < (__u32)inv_got; r++)
                 for (int cpu = 0; cpu < nr; cpu++)
-                    cur.invalid_pkts[r] += values[cpu];
-            }
+                    cur.invalid_pkts[r] += inv_all[(size_t)r * nr + cpu];
             for (__u32 c = 0; c < DET_CLASS_EXCLUSIVE_MAX; c++) {
                 cur.total_pkts += cur.class_pkts[c];
                 cur.total_bytes += cur.class_bytes[c];
@@ -1143,6 +1146,7 @@ skip_classic_protection:
 
 cleanup:
     if (det_raw) free(det_raw);
+    free(inv_all);
     if (raw) free(raw);
     if (values) free (values);
     return NULL;
@@ -1611,9 +1615,18 @@ static void * fixed_ip_ringbuf_poll_worker(void * arg)
     }
     // Wait until terminated.
     while (!exiting) {
-        /* Kernel posts [NORMAL] records with BPF_RB_NO_WAKEUP, which can also suppress the
-         * adaptive wakeup of a following record; a bounded timeout drains both (<=100ms). */
-        err = ring_buffer__poll(fixed_ip_ringbuf, 100 /* ms */);
+        /* Kernel posts [NORMAL] records with BPF_RB_NO_WAKEUP, and while one is pending
+         * the adaptive wakeup of every later record is suppressed too. A poll that
+         * times out consumes nothing (libbpf only drains rings epoll reported), so
+         * drain explicitly after every poll: ring_buffer__consume() reads the mmap'd
+         * positions, no syscall. Before this the ring was never drained once a
+         * [NORMAL] record arrived, filled up, and then lost every event. */
+        err = ring_buffer__poll(fixed_ip_ringbuf, 250 /* ms */);
+        if (err >= 0) {
+            int c = ring_buffer__consume(fixed_ip_ringbuf);
+            if (c < 0)
+                err = c;
+        }
         if (err == -EINTR) {
             /* EINTR is not a shutdown request: SIGINT/SIGTERM set `exiting` in
              * sig_handler and the loop condition sees it. epoll_wait also returns
@@ -3907,12 +3920,12 @@ static int send_message_to_api_parser_direct(const char *message)
         }
 
         LOG_E("Failed to send AF_UNIX dgram '%s': %s\n",
-              API_PARSER_UNIX_DGRAM_PATH, strerror(errno));
+              api_parser_sock_addr.sun_path, strerror(errno));
         return -1;
     }
 
     LOG_E("Failed to send AF_UNIX dgram '%s' after retries: %s\n",
-          API_PARSER_UNIX_DGRAM_PATH, strerror(errno));
+          api_parser_sock_addr.sun_path, strerror(errno));
     return -1;
 }
 

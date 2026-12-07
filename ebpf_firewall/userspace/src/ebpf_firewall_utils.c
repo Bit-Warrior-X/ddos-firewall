@@ -20,6 +20,7 @@
 #include <openssl/buffer.h>
 #include <openssl/sha.h>
 
+#include <bpf/bpf.h>
 #include <ebpf_firewall_common.h>
 #include <ebpf_firewall_core.h>
 #include <ebpf_firewall_log.h>
@@ -34,6 +35,62 @@ const char *ebpf_sqlite_db_path(void)
     if (p && p[0])
         return p;
     return SQLITE_DB_PATH_DEFAULT;
+}
+
+/* Test-only overrides (scratch runs in a netns must not take over the
+ * production control socket or talk to the production api_parser). Unset in
+ * the systemd unit, so production keeps the compiled-in paths. */
+static const char *env_path_or(const char *env, const char *dflt)
+{
+    const char *p = getenv(env);
+    return (p && p[0]) ? p : dflt;
+}
+
+const char *ebpf_ctl_sock_path(void)
+{
+    return env_path_or(SOCK_PATH_ENV, SOCK_PATH);
+}
+
+const char *ebpf_api_parser_sock_path(void)
+{
+    return env_path_or(API_PARSER_SOCK_ENV, API_PARSER_UNIX_DGRAM_PATH);
+}
+
+/* Keys 0..n-1 of an ARRAY / PERCPU_ARRAY map in one BPF_MAP_LOOKUP_BATCH instead
+ * of n lookups (val_bytes = one key's value as the syscall returns it: per-CPU
+ * maps round_up(value_size, 8) * possible CPUs). Returns how many leading keys
+ * were read (fewer when an older object's map is shorter; the rest is zeroed).
+ * Falls back to per-key lookups if the kernel rejects batch ops. */
+int bpf_array_read_n(int fd, __u32 n, void *out, size_t val_bytes)
+{
+    __u32 keys[64];
+    if (fd < 0 || !out || n == 0)
+        return 0;
+    if (n <= 64) {
+        __u32 cnt = n, tok = 0;
+        DECLARE_LIBBPF_OPTS(bpf_map_batch_opts, o);
+        int err = bpf_map_lookup_batch(fd, NULL, &tok, keys, out, &cnt, &o);
+        int eno = err ? (err < 0 ? -err : errno) : 0;
+        if (!err || eno == ENOENT) {
+            if (cnt > n)
+                cnt = n;
+            for (__u32 i = 0; i < cnt; i++)
+                if (keys[i] != i) { cnt = i; break; }   /* arrays return keys in order */
+            if (cnt < n)
+                memset((char *)out + (size_t)cnt * val_bytes, 0, (size_t)(n - cnt) * val_bytes);
+            return (int)cnt;
+        }
+    }
+    __u32 got = 0;
+    for (__u32 k = 0; k < n; k++) {
+        void *v = (char *)out + (size_t)k * val_bytes;
+        if (bpf_map_lookup_elem(fd, &k, v) != 0) {
+            memset(v, 0, (size_t)(n - k) * val_bytes);
+            break;
+        }
+        got++;
+    }
+    return (int)got;
 }
 
 static void trim(char *s) {

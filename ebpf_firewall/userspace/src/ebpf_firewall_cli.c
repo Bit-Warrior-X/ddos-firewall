@@ -641,7 +641,8 @@ static int send_and_print(const char *msg) {
     if (fd == -1) { perror("socket"); return 2; }
 
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    strncpy(addr.sun_path, SOCK_PATH, sizeof addr.sun_path - 1);
+    const char *sp = getenv("SPARTA_SOCK_PATH");   /* test-only override */
+    strncpy(addr.sun_path, (sp && sp[0]) ? sp : SOCK_PATH, sizeof addr.sun_path - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == -1) {
         printf("failed\nFirewall is not running\n");
         close(fd); return 2;

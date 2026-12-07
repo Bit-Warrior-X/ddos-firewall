@@ -993,10 +993,10 @@ static void * unix_socket_worker(void * arg)
 
 int init_unix_socket() {
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    strncpy(addr.sun_path, SOCK_PATH, sizeof addr.sun_path - 1);
+    strncpy(addr.sun_path, ebpf_ctl_sock_path(), sizeof addr.sun_path - 1);
 
     /* Clean start */
-    unlink(SOCK_PATH);
+    unlink(addr.sun_path);
     if ((srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) == -1) {
         LOG_E("socket");
         return -1;
@@ -1028,5 +1028,5 @@ int init_unix_socket() {
 void close_unix_socket() {
     if (srv_fd != -1) 
         close(srv_fd);
-    unlink(SOCK_PATH);
+    unlink(ebpf_ctl_sock_path());
 }

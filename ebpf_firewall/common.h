@@ -14,6 +14,9 @@
 #define NGINX_UNIX_PATH             "/tmp/unix.sock"
 #define FIFO_PATH                   "/tmp/firewall_to_api_parser.fifo"
 #define API_PARSER_UNIX_DGRAM_PATH  "/tmp/firewall_to_api_parser.sock"
+/* Test-only env overrides for the two paths above (unset in production). */
+#define SOCK_PATH_ENV               "SPARTA_SOCK_PATH"
+#define API_PARSER_SOCK_ENV         "SPARTA_API_PARSER_SOCK"
 
 /* Unused by verifiers. The public key is license/embedded_pubkey.h. */
 #define PUBKEY_PATH                 "PUBKEY_PATH"
