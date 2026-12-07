@@ -291,9 +291,18 @@ def _teardown_locked() -> Tuple[bool, str]:
     return False, err
 
 
+SPARTA_UNREACHABLE_PREFIX = "sparta unreachable: "
+
+
 def _sparta_add_block_ips(ips: Sequence[str], ttl: int, reason: str) -> Tuple[bool, str]:
+    """Send ADD_BLOCK_IPS to Sparta.
+
+    A detail starting with SPARTA_UNREACHABLE_PREFIX means nothing reached
+    Sparta (socket missing or connect/send failed), so the caller may fall
+    back to nftables. Any other failure is Sparta's own answer.
+    """
     if not os.path.exists(SPARTA_SOCK):
-        return False, f"sparta sock missing: {SPARTA_SOCK}"
+        return False, f"{SPARTA_UNREACHABLE_PREFIX}sock missing: {SPARTA_SOCK}"
     tag = (reason or REASON_DEFAULT).replace(" ", "_")[:64] or REASON_DEFAULT
     payload = f"ADD_BLOCK_IPS {int(ttl)} {tag}\n" + "\n".join(ips) + "\nEND\n"
     try:
@@ -315,6 +324,8 @@ def _sparta_add_block_ips(ips: Sequence[str], ttl: int, reason: str) -> Tuple[bo
                         break
         sock.close()
     except OSError as exc:
+        if not chunks:
+            return False, f"{SPARTA_UNREACHABLE_PREFIX}{exc}"
         return False, f"sparta sock: {exc}"
     raw = b"".join(chunks).decode("utf-8", errors="replace")
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
@@ -379,6 +390,16 @@ def escalate_ips(
 
     if backend == "sparta":
         ok, detail = _sparta_add_block_ips(clean, ttl_i, reason)
+        if not ok and detail.startswith(SPARTA_UNREACHABLE_PREFIX):
+            # L4 is licensed but Sparta is not running (not installed, or
+            # down/restarting). Block in nftables rather than drop the batch;
+            # the set's per-element timeout expires these on its own.
+            nft_ok, nft_detail = _nft_add_elements(clean, ttl_i)
+            print(f"[L7_ESCALATE] {detail}; nft fallback -> "
+                  f"{'ok' if nft_ok else 'fail'}: {nft_detail}", flush=True)
+            if nft_ok:
+                backend = "nft-fallback"
+            ok, detail = nft_ok, (nft_detail if nft_ok else f"{detail}; nft fallback: {nft_detail}")
     else:
         ok, detail = _nft_add_elements(clean, ttl_i)
 
