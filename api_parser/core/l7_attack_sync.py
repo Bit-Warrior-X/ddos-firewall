@@ -29,12 +29,10 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
 import config
 from core import report_spool
+from core.athens_cache_stats import athens_get
 
-ATHENS_BASE = getattr(config, "L7_CACHE_PURGE_BASE", "http://127.0.0.1:9000").rstrip("/")
 POLL_INTERVAL = int(getattr(config, "L7_ATTACK_POLL_INTERVAL", 5))
 UPDATE_INTERVAL = int(getattr(config, "L7_ATTACK_UPDATE_INTERVAL", 30))
 RETENTION_DAYS = int(getattr(config, "L7_ATTACK_RETENTION_DAYS", 180))
@@ -159,28 +157,11 @@ def init_db() -> None:
             conn.close()
 
 
-_tls = threading.local()
-
-
-def _session() -> requests.Session:
-    """Per-thread keep-alive session to Athens (sync loop + API handlers)."""
-    session = getattr(_tls, "session", None)
-    if session is None:
-        session = _tls.session = requests.Session()
-        # Localhost Athens: no proxy-env / ~/.netrc lookup per request.
-        session.trust_env = False
-    return session
-
-
 def _athens_get(params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
-    try:
-        resp = _session().get(f"{ATHENS_BASE}/l7_attack", params=params or {}, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 404:
-            return False, "not_found"
-        resp.raise_for_status()
-        return True, resp.json()
-    except (requests.exceptions.RequestException, ValueError) as exc:
-        return False, str(exc)
+    ok, status, data = athens_get("/l7_attack", params)
+    if status == 404:
+        return False, "not_found"
+    return ok, data
 
 
 def _get_row(conn: sqlite3.Connection, incident_id: str) -> Optional[sqlite3.Row]:

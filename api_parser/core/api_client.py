@@ -31,11 +31,44 @@ _post_fail_lock = threading.Lock()
 _tls = threading.local()
 
 
+_env_inert = None
+
+
+def _environment_is_inert() -> bool:
+    """True when requests' trust_env lookups cannot change a panel request.
+
+    With trust_env on, every request re-reads the proxy env vars, the CA-bundle
+    env vars and ~/.netrc (parsed with shlex): ~0.5 ms CPU per POST, one POST
+    per shield event / temp-blacklist entry. When none of them applies to the
+    configured panel URLs, skipping those lookups changes nothing.
+    """
+    global _env_inert
+    if _env_inert is None:
+        try:
+            import os
+            import urllib.request
+            from requests.utils import get_netrc_auth
+
+            urls = {v for k, v in vars(config).items()
+                    if k.endswith("_URL") and isinstance(v, str) and v.startswith("http")}
+            _env_inert = (
+                not urllib.request.getproxies()
+                and not os.environ.get("REQUESTS_CA_BUNDLE")
+                and not os.environ.get("CURL_CA_BUNDLE")
+                and all(get_netrc_auth(u) is None for u in urls)
+            )
+        except Exception:
+            _env_inert = False
+    return _env_inert
+
+
 def _session() -> requests.Session:
     session = getattr(_tls, "session", None)
     if session is None:
         session = _tls.session = requests.Session()
         session.verify = getattr(config, "PANEL_TLS_VERIFY", True)
+        if _environment_is_inert():
+            session.trust_env = False
     return session
 
 

@@ -149,6 +149,8 @@ SHIELD_MAC_SCAN_REPORT_URL = f"{API_BASE_URL}/report_mac_scan"
 SHIELD_DECISION_REPORT_URL = f"{API_BASE_URL}/report_shield_decision"
 SHIELD_REPORT_FLUSH_INTERVAL = float(os.environ.get("SHIELD_REPORT_FLUSH_INTERVAL", "2"))
 SHIELD_REPORT_BATCH_MAX = int(os.environ.get("SHIELD_REPORT_BATCH_MAX", "50"))
+# Concurrent panel POSTs (one event each); events about one subject stay in order.
+SHIELD_REPORT_WORKERS = int(os.environ.get("SHIELD_REPORT_WORKERS", "4"))
 
 # Shared bad-IP feeds (Spamhaus DROP + FireHOL level1)
 SHIELD_FEED_SYNC_INTERVAL = int(os.environ.get("SHIELD_FEED_SYNC_INTERVAL", "3600"))

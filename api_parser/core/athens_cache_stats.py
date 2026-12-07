@@ -2,10 +2,14 @@
 """Fetch L7 cache stats from Athens internal API (:9000)."""
 from __future__ import annotations
 
+import http.client
+import json
+import socket
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from urllib.parse import urlencode, urlsplit
 
 import config
 
@@ -15,6 +19,13 @@ TOP_MISS_URLS_LIMIT = int(getattr(config, "CACHE_HIT_TOP_MISS_URLS", 50))
 
 
 _tls = threading.local()
+
+_BASE = urlsplit(ATHENS_STATS_BASE)
+# Plain-http Athens (the default http://127.0.0.1:9000) goes through a thin
+# http.client keep-alive connection: requests/urllib3 cost ~2.5 ms CPU per
+# GET here (12-25 GETs per metrics tick). Anything else keeps using requests.
+_FAST = _BASE.scheme == "http" and bool(_BASE.hostname)
+_PREFIX = _BASE.path.rstrip("/")
 
 
 def _session() -> requests.Session:
@@ -28,14 +39,56 @@ def _session() -> requests.Session:
     return session
 
 
-def _get_json(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
-    url = f"{ATHENS_STATS_BASE}{path}"
+def _conn() -> http.client.HTTPConnection:
+    conn = getattr(_tls, "conn", None)
+    if conn is None:
+        conn = _tls.conn = http.client.HTTPConnection(
+            _BASE.hostname, _BASE.port or 80, timeout=REQUEST_TIMEOUT)
+    return conn
+
+
+def athens_get(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any, Any]:
+    """GET an Athens JSON endpoint. Returns (ok, status, data). ok is False on
+    a connection error or timeout (status None), HTTP >= 400 or a body that is
+    not JSON; data is then the error text."""
+    if not _FAST:
+        try:
+            resp = _session().get(f"{ATHENS_STATS_BASE}{path}", params=params or {},
+                                  timeout=REQUEST_TIMEOUT)
+        except requests.exceptions.RequestException as exc:
+            return False, None, str(exc)
+        status, body = resp.status_code, resp.content
+    else:
+        target = _PREFIX + path
+        if params:
+            target += "?" + urlencode(params, doseq=True)
+        for attempt in (0, 1):
+            conn = _conn()
+            reused = conn.sock is not None
+            try:
+                conn.request("GET", target)
+                resp = conn.getresponse()
+                body = resp.read()
+                status = resp.status
+                break
+            except (http.client.HTTPException, OSError) as exc:
+                conn.close()
+                # Athens closed the idle keep-alive connection: retry once on
+                # a new one (not after a timeout: that would double the wait).
+                if attempt == 0 and reused and not isinstance(exc, socket.timeout):
+                    continue
+                return False, None, str(exc) or type(exc).__name__
+    if status >= 400:
+        return False, status, f"HTTP {status} for {path}"
     try:
-        resp = _session().get(url, params=params or {}, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        return True, resp.json()
-    except (requests.exceptions.RequestException, ValueError) as exc:
-        return False, str(exc)
+        return True, status, json.loads(body)
+    except ValueError as exc:
+        return False, status, f"invalid JSON from {path}: {exc}"
+
+
+def _get_json(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[bool, Any]:
+    ok, _, data = athens_get(path, params)
+    return ok, data
 
 
 def list_closed_timestamps(endpoint: str) -> Tuple[bool, Any]:

@@ -117,44 +117,111 @@ def _requeue_front(rcli, raws: list) -> None:
         pass
 
 
-def _flush_once(batch_max: int) -> tuple:
+def _parse(raw):
+    """Decode one queued item. Returns (kind, handler, payload) or None (drop)."""
+    try:
+        item = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("kind") or "").strip().lower()
+    payload = item.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    handler = _KIND_HANDLERS.get(kind)
+    if not handler:
+        print(f"[SHIELD] unknown report kind={kind!r}, dropping", flush=True)
+        return None
+    if kind in _DECISION_KINDS and not _decision_complete(payload):
+        _note_skipped(payload)
+        return None
+    return kind, handler, payload
+
+
+def _lane_key(payload: Dict[str, Any]) -> str:
+    """Events about one subject (site + user, else site + ip) share a lane, so
+    the panel sees them in queue order (e.g. a sharing alert before its close)."""
+    return f"{payload.get('site_id')}|{payload.get('username') or payload.get('ip') or ''}"
+
+
+def _send_lane(lane: list) -> tuple:
+    """POST one lane's events in order; stop at the first retryable failure.
+
+    Returns (sent, unsent batch indexes, dropped [(kind, status)], retry, exc).
+    The event whose handler raised is dropped, as before; the rest go back.
+    """
+    sent = 0
+    dropped = []
+    for pos, (idx, kind, handler, payload) in enumerate(lane):
+        try:
+            ok, status = handler(payload)
+        except Exception as exc:
+            return sent, [e[0] for e in lane[pos + 1:]], dropped, False, exc
+        if ok:
+            sent += 1
+        elif status in _DROP_HTTP:
+            dropped.append((kind, status))
+        else:
+            return sent, [e[0] for e in lane[pos:]], dropped, True, None
+    return sent, [], dropped, False, None
+
+
+_pool = None
+
+
+def _get_pool(workers: int):
+    global _pool
+    if _pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="shield_report_sync")
+    return _pool
+
+
+def _flush_once(batch_max: int, workers: int = 1) -> tuple:
     """Send one batch. Returns (sent, more): more=True when the batch came
-    back full and nothing failed, i.e. the caller should drain again now."""
+    back full and nothing failed, i.e. the caller should drain again now.
+
+    The panel takes one event per POST; with workers > 1 the batch is split
+    into lanes by subject and the lanes are posted concurrently (per-subject
+    order is kept). Unsent events go back to the head in queue order.
+    """
     rcli = RedisClient.get_client()
     batch_max = max(1, batch_max)
     batch = _pop_batch(rcli, batch_max)
-    sent = 0
+    workers = max(1, workers)
+    lanes = [[] for _ in range(workers)]
     for idx, raw in enumerate(batch):
-        try:
-            item = json.loads(raw)
-        except Exception:
+        parsed = _parse(raw)
+        if parsed is None:
             continue
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "").strip().lower()
-        payload = item.get("payload")
-        if not isinstance(payload, dict):
-            continue
-        handler = _KIND_HANDLERS.get(kind)
-        if not handler:
-            print(f"[SHIELD] unknown report kind={kind!r}, dropping", flush=True)
-            continue
-        if kind in _DECISION_KINDS and not _decision_complete(payload):
-            _note_skipped(payload)
-            continue
-        try:
-            ok, status = handler(payload)
-        except Exception:
-            # As before, the item that raised is dropped; the rest go back.
-            _requeue_front(rcli, batch[idx + 1:])
-            raise
-        if ok:
-            sent += 1
-            continue
-        if status in _DROP_HTTP:
+        kind, handler, payload = parsed
+        lane = lanes[hash(_lane_key(payload)) % workers] if workers > 1 else lanes[0]
+        lane.append((idx, kind, handler, payload))
+    lanes = [lane for lane in lanes if lane]
+    if len(lanes) > 1:
+        results = list(_get_pool(workers).map(_send_lane, lanes))
+    else:
+        results = [_send_lane(lane) for lane in lanes]
+    sent = 0
+    unsent = []
+    retry = False
+    error = None
+    for lane_sent, lane_unsent, dropped, lane_retry, exc in results:
+        sent += lane_sent
+        unsent.extend(lane_unsent)
+        for kind, status in dropped:
             _note_dropped(kind, status)
-            continue
-        _requeue_front(rcli, batch[idx:])
+        retry = retry or lane_retry
+        if exc is not None and error is None:
+            error = exc
+    if unsent:
+        unsent.sort()
+        _requeue_front(rcli, [batch[i] for i in unsent])
+    if error is not None:
+        raise error
+    if retry:
         time.sleep(1.0)
         return sent, False
     return sent, len(batch) >= batch_max
@@ -163,14 +230,15 @@ def _flush_once(batch_max: int) -> tuple:
 def _run_loop():
     interval = float(getattr(config, "SHIELD_REPORT_FLUSH_INTERVAL", 2) or 2)
     batch_max = int(getattr(config, "SHIELD_REPORT_BATCH_MAX", 50) or 50)
+    workers = int(getattr(config, "SHIELD_REPORT_WORKERS", 4) or 1)
     print(
-        f"[SHIELD] report sync started interval={interval}s batch={batch_max}",
+        f"[SHIELD] report sync started interval={interval}s batch={batch_max} workers={workers}",
         flush=True,
     )
     while True:
         more = False
         try:
-            _, more = _flush_once(batch_max)
+            _, more = _flush_once(batch_max, workers)
         except Exception as exc:
             print(f"[SHIELD] report sync error: {exc}", flush=True)
         if not more:
