@@ -465,10 +465,12 @@ def _collect_l4(items: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
 def _collect_athens(items: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
     pending: List[Tuple[str, str, int]] = []
     for endpoint in ATHENS_ENDPOINTS:
-        ok, data = list_closed_timestamps(endpoint)
+        last = _last_ts("athens", endpoint)
+        # after=: newer Athens sends only the stamps past the cursor; older
+        # Athens sends the full list, which _stamps_newer filters anyway.
+        ok, data = list_closed_timestamps(endpoint, last if last > 0 else None)
         if not ok or not isinstance(data, list):
             continue
-        last = _last_ts("athens", endpoint)
         for ts in _new_timestamps(_stamps_newer(data, last), last, _bucket_limit(last)):
             ok_b, body = _get_json(f"/{endpoint}", {"timestamp": ts})
             if not ok_b:

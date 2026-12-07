@@ -6,6 +6,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -91,15 +92,39 @@ def _get_json(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[bool,
     return ok, data
 
 
-def list_closed_timestamps(endpoint: str) -> Tuple[bool, Any]:
-    """Return closed bucket timestamps (oldest first) for an Athens stats endpoint."""
-    return _get_json(f"/{endpoint}/timestamps")
+# Athens 278885b+ answers /<endpoint>/timestamps?after=<ts> with only the
+# entries newer than ts (a few bytes instead of the ~19 KB, 1440-entry list).
+# Older builds ignore the parameter and send the whole list, so callers must
+# still filter by `> after` themselves. A 400 means this Athens rejects the
+# parameter: retry without it and leave it off for a while.
+_AFTER_RETRY_SEC = 600.0
+_after_off_until = 0.0
 
 
-def latest_closed_timestamp(endpoint: str) -> Tuple[bool, Any]:
-    ok, data = list_closed_timestamps(endpoint)
+def list_closed_timestamps(endpoint: str, after=None) -> Tuple[bool, Any]:
+    """Return closed bucket timestamps (oldest first) for an Athens stats endpoint.
+
+    With `after` (a unix ts > 0) Athens may return only the newer entries, or
+    (older Athens) the full list: the caller filters by `> after` either way.
+    """
+    global _after_off_until
+    path = f"/{endpoint}/timestamps"
+    if after is not None and after > 0 and time.monotonic() >= _after_off_until:
+        ok, status, data = athens_get(path, {"after": int(after)})
+        if ok or status != 400:
+            return ok, data
+        _after_off_until = time.monotonic() + _AFTER_RETRY_SEC
+    return _get_json(path)
+
+
+def latest_closed_timestamp(endpoint: str, after=None) -> Tuple[bool, Any]:
+    """Newest closed bucket timestamp. With `after`, when Athens reports
+    nothing newer than it, returns (True, after)."""
+    ok, data = list_closed_timestamps(endpoint, after)
     if not ok:
         return False, data
+    if after is not None and after > 0 and isinstance(data, list) and not data:
+        return True, int(after)
     if not isinstance(data, list) or not data:
         return False, "no closed timestamps"
     try:

@@ -82,7 +82,11 @@ def report_cache_hit_once(force: bool = False) -> bool:
         print("[CACHE_HIT_SYNC] No API token; skipping report", flush=True)
         return False
 
-    ok_ts, ts_or_err = latest_closed_timestamp("content_type_request_stats")
+    with _lock:
+        after = None if force else _last_reported_ts
+    # With after=, newer Athens lists only buckets past the last report (and
+    # an empty list comes back as `after` itself, i.e. nothing new).
+    ok_ts, ts_or_err = latest_closed_timestamp("content_type_request_stats", after)
     if not ok_ts:
         print(f"[CACHE_HIT_SYNC] No Athens timestamp yet: {ts_or_err}", flush=True)
         return False
