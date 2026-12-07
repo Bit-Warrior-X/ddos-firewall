@@ -160,8 +160,23 @@ def _stamps_after(msg: str, after: int) -> List[int]:
     return sorted({v for v in vals if v > after})
 
 
+# Newer Sparta accepts `TRAFFIC_TIMESTAMPS <after>` and lists only newer entries.
+# An older one answers "failed / Usage failed": re-send the bare command and leave
+# the argument off for a while. `_stamps_after` filters by `> after` either way.
+_AFTER_RETRY_SEC = 600.0
+_after_off_until = 0.0
+
+
 def _sparta_timestamps(after: int = 0) -> Tuple[bool, Any]:
-    parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS"])
+    global _after_off_until
+    parsed = None
+    if after > 0 and time.monotonic() >= _after_off_until:
+        parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS", str(int(after))])
+        if parsed.get("status") != "success":
+            _after_off_until = time.monotonic() + _AFTER_RETRY_SEC
+            parsed = None
+    if parsed is None:
+        parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS"])
     ok, msg = _parse_sparta_cli(parsed)
     if not ok:
         return False, msg
