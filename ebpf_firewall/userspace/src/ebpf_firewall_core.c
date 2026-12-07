@@ -3936,6 +3936,10 @@ int send_message_to_api_parser(const char *message) {
     if (!message) {
         return -1;
     }
+    /* Reasons without an API payload (e.g. BLOCK_END, whose report is
+     * compiled out) build an empty string: do not queue an empty datagram. */
+    if (!message[0])
+        return 0;
 
     //LOG_D("%s", message);
     (void)pthread_once(&fifo_sender_once, init_fifo_sender_worker_once);

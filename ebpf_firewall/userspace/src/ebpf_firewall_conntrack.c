@@ -15,9 +15,11 @@
  */
 
  #include <ebpf_firewall_common.h>
+ #include <fcntl.h>
  #include <ebpf_firewall_conntrack.h>
  #include <ebpf_firewall_log.h>
  #include <ebpf_firewall_config.h>
+ #include <ebpf_firewall_core.h>   /* blocked_sweep_hint */
  
  #define MAX_EVENTS 10
  #define MAX_RETRIES 3
@@ -27,10 +29,11 @@
  /* A full dump of a multi-million-entry table under flood is itself expensive. */
  #define RECOVERY_DUMP_MIN_INTERVAL_S 10
  /*
-  * nf_conntrack ATTR_TCP_FLAGS_* are IP_CT_TCP_FLAG_* bits, not wire TCP flags.
-  * 0x02 is IP_CT_TCP_FLAG_SACK_PERM (not SYN). 0x10 is IP_CT_TCP_FLAG_SEEN_SYN.
+  * 1 once nf_conntrack_tcp_loose is known to be 0 (read as 0, or set to 0 by
+  * enforce_tcp_loose_off). With loose off, conntrack creates TCP entries only
+  * from a SYN, so every ESTABLISHED entry went through a real handshake.
   */
- #define CT_TCP_FLAG_SEEN_SYN  0x10
+ static volatile int tcp_loose_is_off;
  
  static struct nfct_handle *h = NULL;    /* live events (UPDATE + DESTROY, TCP only) */
  static struct nfct_handle *dh = NULL;   /* initial / recovery table dumps */
@@ -410,7 +413,8 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
          if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
              __u64 now = (__u64)ts.tv_sec * 1000000000ULL + (__u64)ts.tv_nsec;
              __u64 expire = now + global_fw_config.g_config.black_ip_duration;
-             bpf_map_update_elem(block_ips_map_fd, &sip, &expire, BPF_ANY);
+             if (bpf_map_update_elem(block_ips_map_fd, &sip, &expire, BPF_ANY) == 0)
+                 blocked_sweep_hint(expire);
              clear_tracked_tcp_state_for_blocked_ip(established_map_fd,
                                                     connection_map_fd, sip);
          }
@@ -418,24 +422,20 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
  }
  
  
- /* 1 if conntrack saw a real SYN for this flow (not a loose mid-stream pickup). */
+ /*
+  * 1 if this ESTABLISHED entry came from a real handshake, not a loose
+  * mid-stream pickup. conntrack exports no "saw SYN" bit: the TCP flag attrs
+  * are IP_CT_TCP_FLAG_* (0x10 is DATA_UNACKNOWLEDGED, set only while data is
+  * in flight), so testing them rejected almost every flow and left
+  * tcp_established_map (and the per-source connection count) nearly empty.
+  * The reliable signal is nf_conntrack_tcp_loose == 0: then conntrack only
+  * creates TCP entries from a SYN, and entries adopted while loose was on
+  * were flushed by conntrack_prepare_start().
+  */
  static int conntrack_saw_syn(const struct nf_conntrack *ct)
  {
-     uint8_t flags = 0;
-     int have_flags = 0;
-
-     if (nfct_attr_is_set(ct, ATTR_TCP_FLAGS_ORIG)) {
-         flags |= nfct_get_attr_u8(ct, ATTR_TCP_FLAGS_ORIG);
-         have_flags = 1;
-     }
-     if (nfct_attr_is_set(ct, ATTR_TCP_FLAGS_REPL)) {
-         flags |= nfct_get_attr_u8(ct, ATTR_TCP_FLAGS_REPL);
-         have_flags = 1;
-     }
-     /* No flag attrs: allow only when loose is off (sysctl). Prefer SEEN_SYN. */
-     if (!have_flags)
-         return 1;
-     return (flags & CT_TCP_FLAG_SEEN_SYN) != 0;
+     (void)ct;
+     return tcp_loose_is_off;
  }
 
  /*
@@ -544,10 +544,27 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
  
      uint8_t state = nfct_get_attr_u8(ct, ATTR_TCP_STATE);
  
-     /* Only process ESTABLISHED state for NEW/UPDATE events */
+     /* NEW/UPDATE: ESTABLISHED adds the flow. An UPDATE into a closing state
+      * releases it at once: waiting for DESTROY kept every closed connection
+      * tracked (and counted toward tcp_connection_limit_cnt) through the
+      * 120 s TIME_WAIT. The later DESTROY then finds nothing to release. */
+     int closing = 0;
      if ((type == NFCT_T_NEW || type == NFCT_T_UPDATE) &&
-         state != TCP_CONNTRACK_ESTABLISHED)
-         return NFCT_CB_CONTINUE;
+         state != TCP_CONNTRACK_ESTABLISHED) {
+         if (type != NFCT_T_UPDATE)
+             return NFCT_CB_CONTINUE;
+         switch (state) {
+         case TCP_CONNTRACK_FIN_WAIT:
+         case TCP_CONNTRACK_CLOSE_WAIT:
+         case TCP_CONNTRACK_LAST_ACK:
+         case TCP_CONNTRACK_TIME_WAIT:
+         case TCP_CONNTRACK_CLOSE:
+             closing = 1;
+             break;
+         default:
+             return NFCT_CB_CONTINUE;
+         }
+     }
  
      /* Get both directions */
      uint32_t orig_sip   = nfct_get_attr_u32(ct, ATTR_ORIG_IPV4_SRC);
@@ -565,7 +582,7 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
       * This prevents blocked IPs from getting established-connection fast-path
       * treatment in the XDP handlers.
       */
-     if (type == NFCT_T_NEW || type == NFCT_T_UPDATE) {
+     if ((type == NFCT_T_NEW || type == NFCT_T_UPDATE) && !closing) {
          /* nf_conntrack_tcp_loose picks up a raw PSH+ACK as ESTABLISHED.
           * xdp_main would then skip STOMP/HANDSHAKE for that flow, so the
           * attack counter stays far below the PSH+ACK flag count.
@@ -599,7 +616,7 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
          }
      }
  
-     if (type == NFCT_T_DESTROY) {
+     if (type == NFCT_T_DESTROY || closing) {
          if (is_ip_blocked(orig_sip) || is_ip_blocked(repl_sip)) {
              /* Blocked: clean up stale map entries, do not touch the counter. */
              established_map_del(orig_sip, orig_sport);
@@ -622,6 +639,16 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
  }
  
  
+ static void set_nonblock(int fd, int on)
+ {
+     int fl = fcntl(fd, F_GETFL);
+     if (fl < 0)
+         return;
+     fl = on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+     if (fcntl(fd, F_SETFL, fl) < 0)
+         LOG_W("fcntl(O_NONBLOCK=%d): %s\n", on, strerror(errno));
+ }
+
  static void *conntrack_thread(void *arg) {
      struct nfct_handle *handle = (struct nfct_handle *)arg;
      int epoll_fd, nfctfd;
@@ -650,6 +677,17 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
          }
      }
  
+     /*
+      * nfct_catch() loops on recv() until an error or NFCT_CB_STOP, so on a
+      * blocking socket it never returns: the thread stayed inside whichever
+      * handle fired first and the other one was never read again (no TCP
+      * UPDATE/DESTROY, or no UDP NAT mirror inserts). Non-blocking, it drains
+      * what is queued and returns -1/EAGAIN, so epoll serves both handles.
+      */
+     set_nonblock(nfctfd, 1);
+     if (udpfd >= 0)
+         set_nonblock(udpfd, 1);
+
      time_t last_recovery_dump = 0;
      unsigned long overflows_suppressed = 0;
 
@@ -665,7 +703,8 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
                  /* Lost events (ENOBUFS): the next full dump (TCP overflow
                   * recovery) re-adds live entries; a stale key only lets that
                   * exact 4-tuple through until LRU eviction. */
-                 if (nfct_catch(uh) < 0 && errno != ENOBUFS && errno != EINTR) {
+                 if (nfct_catch(uh) < 0 && errno != ENOBUFS && errno != EINTR &&
+                     errno != EAGAIN && errno != EWOULDBLOCK) {
                      LOG_W("UDP NAT reply mirror stopped: nfct_catch %s\n", strerror(errno));
                      epoll_ctl(epoll_fd, EPOLL_CTL_DEL, udpfd, NULL);
                      udpfd = -1;
@@ -689,12 +728,21 @@ int reconcile_blocked_ips_tracked_state(struct bpf_object *obj)
                          current_buf_size *= 2;
                          set_socket_buffer_size(nfctfd, current_buf_size);
                      }
+                     /* A dump reads its reply with nfct_catch semantics: it
+                      * needs a blocking socket (the event socket has none of
+                      * its own when the separate dump handle failed to open). */
+                     if (!dh)
+                         set_nonblock(nfctfd, 0);
                      if (nfct_query(dh ? dh : handle, NFCT_Q_DUMP, &ct_family) < 0) {
                          LOG_E("Recovery dump failed: %s\n", strerror(errno));
                      } else {
                          LOG_D("Recovery sync successful\n");
                      }
+                     if (!dh)
+                         set_nonblock(nfctfd, 1);
                      continue;
+                 } else if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                     continue;   /* drained */
                  } else if (ret < 0) {
                      LOG_E("nfct_catch: %s\n", strerror(errno));
                      exiting = 1;
@@ -766,14 +814,18 @@ static int enforce_tcp_loose_off(void)
     if (fscanf(f, "%d", &cur) != 1)
         cur = -1;
     fclose(f);
-    if (cur == 0)
+    if (cur == 0) {
+        tcp_loose_is_off = 1;
         return 0;
+    }
 
     f = fopen(path, "w");
     if (!f || fputs("0\n", f) < 0 || fclose(f) != 0) {
         LOG_W("set %s=0 failed: %s\n", path, strerror(errno));
+        tcp_loose_is_off = 0;
         return cur;
     }
+    tcp_loose_is_off = 1;
     LOG_I("nf_conntrack_tcp_loose %d -> 0\n", cur);
     return cur;
 }
