@@ -2140,9 +2140,10 @@ def _apply_site_shield(site_id: int, shield_in) -> tuple:
             500,
         )
 
-    # attackMode is per site; L7 Guard attack detection is configured per edge
-    # (/l7_update_l7guard). Writing a site's mode into the edge-wide config made
-    # the last site pushed decide for every site, so it is no longer done here.
+    # attackMode is per site and applied by Athens (resty.site_attack) from
+    # this site's shield settings. L7 Guard is configured per edge
+    # (/l7_update_l7guard); writing a site's mode into the edge-wide config
+    # made the last site pushed decide for every site, so it is not done here.
 
     return payload, None
 
