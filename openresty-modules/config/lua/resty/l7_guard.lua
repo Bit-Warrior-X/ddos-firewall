@@ -226,36 +226,35 @@ function _M.log(status)
     -- A counter can only cross its threshold on the request that increments
     -- it, so only the counter bumped here is compared (status-based kinds are
     -- mutually exclusive). The other counters are read only on a hit, to keep
-    -- the reason priority and the log line exactly as before. Plain locals
-    -- (not a table) on the common no-hit path.
+    -- the reason priority and the log line exactly as before.
     local req = count(dict, "req", ip, bucket, ttl)
-    local bad, rst, rej, bare
+    local c = { req = req }
     local hit = false
     if status == nil then
         status = ngx.var.status
     end
     if is_bad_request(status) then
-        bad = count(dict, "bad", ip, bucket, ttl)
-        hit = bad >= cfg.bad_threshold
+        c.bad = count(dict, "bad", ip, bucket, ttl)
+        hit = c.bad >= cfg.bad_threshold
     elseif is_reset(status) then
-        rst = count(dict, "rst", ip, bucket, ttl)
-        hit = rst >= cfg.rst_threshold
+        c.rst = count(dict, "rst", ip, bucket, ttl)
+        hit = c.rst >= cfg.rst_threshold
     elseif is_rejected(status) then
-        rej = count(dict, "rej", ip, bucket, ttl)
-        hit = rej >= cfg.rej_threshold
+        c.rej = count(dict, "rej", ip, bucket, ttl)
+        hit = c.rej >= cfg.rej_threshold
     end
     if is_bare_h2() then
-        bare = count(dict, "bare", ip, bucket, ttl)
+        c.bare = count(dict, "bare", ip, bucket, ttl)
     end
 
     -- bare only matters once req reaches the halved threshold.
     local req_threshold = cfg.req_threshold
     local half = math.floor(req_threshold / 2)
     if req >= half then
-        if not bare then
-            bare = dict:get("c:bare:" .. ip .. ":" .. bucket) or 0
+        if not c.bare then
+            c.bare = dict:get("c:bare:" .. ip .. ":" .. bucket) or 0
         end
-        if bare * 2 >= req then
+        if c.bare * 2 >= req then
             req_threshold = half
         end
         if req >= req_threshold then
@@ -267,13 +266,10 @@ function _M.log(status)
     end
 
     local suffix = ":" .. ip .. ":" .. bucket
-    local c = {
-        req = req,
-        rst = rst or dict:get("c:rst" .. suffix) or 0,
-        rej = rej or dict:get("c:rej" .. suffix) or 0,
-        bad = bad or dict:get("c:bad" .. suffix) or 0,
-        bare = bare or dict:get("c:bare" .. suffix) or 0,
-    }
+    c.rst = c.rst or dict:get("c:rst" .. suffix) or 0
+    c.rej = c.rej or dict:get("c:rej" .. suffix) or 0
+    c.bad = c.bad or dict:get("c:bad" .. suffix) or 0
+    c.bare = c.bare or dict:get("c:bare" .. suffix) or 0
 
     local reason
     if c.rst >= cfg.rst_threshold then
