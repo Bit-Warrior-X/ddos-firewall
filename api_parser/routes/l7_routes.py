@@ -2140,26 +2140,9 @@ def _apply_site_shield(site_id: int, shield_in) -> tuple:
             500,
         )
 
-    # Map attackMode onto server-scoped l7guard attack_detect (best-effort).
-    try:
-        settings = (payload or {}).get("settings") or {}
-        mode = str(settings.get("attackMode") or "auto").lower()
-        overrides = dict(RedisClient.get_l7guard_overrides() or {})
-        if mode == "off":
-            overrides["attack_detect"] = False
-        else:
-            overrides["attack_detect"] = True
-            # auto/always: raise floors toward PDF threshold when always on
-            thr = int(settings.get("attackThresholdRpm") or 3000)
-            if mode == "always":
-                overrides["attack_floor_flood"] = max(50, thr // 60)
-            elif mode == "auto":
-                overrides["attack_floor_flood"] = max(
-                    100, min(500, thr // 60)
-                )
-        RedisClient.store_l7guard_config(overrides)
-    except Exception as exc:
-        print(f"[SHIELD] l7guard attackMode map failed: {exc}", flush=True)
+    # attackMode is per site; L7 Guard attack detection is configured per edge
+    # (/l7_update_l7guard). Writing a site's mode into the edge-wide config made
+    # the last site pushed decide for every site, so it is no longer done here.
 
     return payload, None
 

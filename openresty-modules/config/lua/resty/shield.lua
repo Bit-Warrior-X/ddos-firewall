@@ -1,6 +1,8 @@
 -- Proxy Shield request pipeline (Athens).
--- Order: feeds → access mode → direct IP → traps → rate/auto-ban → filters →
---        ASN/nettype → sharing/user gates → MAC → streams → (smart scored in log).
+-- General rules, for every site (each off until the site turns it on):
+--   feeds → access mode → direct IP → traps → filters → ASN/nettype → smart.
+-- Shield add-on, only when settings.enabled and profile "xtream":
+--   API rate/auto-ban → user gates → sharing → MAC → streams.
 local ngx = ngx
 local cjson = require "cjson.safe"
 local lrucache = require "resty.lrucache"
@@ -12,10 +14,6 @@ local temp_blacklist = require "resty.temp_blacklist"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
 if not ok_mm then
     maxminddb = nil
-end
-local ok_l7g, l7_guard = pcall(require, "resty.l7_guard")
-if not ok_l7g then
-    l7_guard = nil
 end
 
 local _M = { _VERSION = "1.0.0" }
@@ -200,7 +198,8 @@ local function refuse(site_id, decision, status, opts)
     local ip = ngx.var.remote_addr or ""
     shield_decisions.decision(site_id, decision, {
         ip = ip,
-        username = opts.username or shield_xtream.username(),
+        -- Only the Xtream profile knows what a "user" is; callers pass it.
+        username = opts.username,
         dry_run = opts.dry_run,
         path = opts.path,
         detail = opts.detail,
@@ -211,7 +210,13 @@ local function refuse(site_id, decision, status, opts)
     ngx.var.acl_blocked = 1
     ngx.var.acl_rule_id = "shield:" .. tostring(decision)
     ngx.var.acl_ret = decision
-    ngx.var.waf_rule_type = "shield-" .. tostring(decision)
+    local acl_access = require "resty.acl_access"
+    if acl_access.mark_blocked then
+        -- Also sets $waf_rule_type / $waf_rule_id.
+        acl_access.mark_blocked(site_id ~= 0 and site_id or nil, "shield-" .. tostring(decision), nil)
+    else
+        ngx.var.waf_rule_type = "shield-" .. tostring(decision)
+    end
     if opts.ban_ttl and opts.ban_ttl > 0 then
         add_ban(ip, opts.ban_ttl, decision, site_id)
     end
@@ -260,6 +265,47 @@ local function filter_match(f)
     return false
 end
 
+--- Epoch seconds for an expiry the panel sent: a number, a numeric string or
+--- an RFC 3339 time ("2026-12-08T10:00:00Z", "...+03:00", fractions allowed).
+--- nil when it cannot be read.
+local function to_epoch(v)
+    if v == nil or v == "" or v == ngx.null then
+        return nil
+    end
+    local n = tonumber(v)
+    if n then
+        return n
+    end
+    if type(v) ~= "string" then
+        return nil
+    end
+    local y, mo, d, h, mi, sec, rest = v:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt ](%d%d):(%d%d):(%d%d)(.*)$")
+    if not y then
+        return nil
+    end
+    y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
+    -- days from civil (proleptic Gregorian), UTC
+    local yy = mo <= 2 and y - 1 or y
+    local era = math.floor(yy / 400)
+    local yoe = yy - era * 400
+    local mp = (mo + 9) % 12
+    local doy = math.floor((153 * mp + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    local days = era * 146097 + doe - 719468
+    local t = days * 86400 + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(sec)
+    rest = (rest or ""):gsub("^%.%d+", "")
+    if rest == "" or rest == "Z" or rest == "z" then
+        return t
+    end
+    local sign, oh, om = rest:match("^([%+%-])(%d%d):?(%d%d)$")
+    if not sign then
+        return nil
+    end
+    local off = tonumber(oh) * 3600 + tonumber(om) * 60
+    return sign == "+" and t - off or t + off
+end
+_M._to_epoch = to_epoch
+
 local function user_blocked(doc, username)
     if not username then
         return false
@@ -271,16 +317,12 @@ local function user_blocked(doc, username)
                 return true, "permanent"
             end
             local exp = b.expiresAt
-            if not exp or exp == "" then
+            if exp == nil or exp == "" or exp == ngx.null then
                 return true, "block"
             end
-            -- ISO or epoch
-            local exp_n = tonumber(exp)
-            if exp_n and exp_n > now then
-                return true, "block"
-            end
-            if type(exp) == "string" then
-                -- rough: if opensAt-like future string, treat as still blocked unless parse fails
+            local exp_n = to_epoch(exp)
+            -- An unreadable expiry keeps the block (fail closed), an expired one ends it.
+            if not exp_n or exp_n > now then
                 return true, "block"
             end
         end
@@ -293,15 +335,11 @@ local function user_blocked(doc, username)
                 if st == "permanent" then
                     return true, "permanent"
                 end
-                if not opens or opens == "" then
+                if opens == nil or opens == "" or opens == ngx.null then
                     return true, "closed"
                 end
-                local opens_n = tonumber(opens)
-                if opens_n then
-                    if opens_n > now then
-                        return true, "closed"
-                    end
-                else
+                local opens_n = to_epoch(opens)
+                if not opens_n or opens_n > now then
                     return true, "closed"
                 end
             end
@@ -530,18 +568,6 @@ local function smart_score_and_maybe_ban(site_id, ip, settings, signals)
     add_ban(ip, ttl, "smart", site_id)
 end
 
---- Apply attackMode onto l7guard:config attack_* flags (worker-local best effort).
-local function map_attack_mode(settings)
-    if not l7_guard or not l7_guard.get_config then
-        return
-    end
-    local mode = tostring(settings.attackMode or "auto"):lower()
-    -- l7_guard polls Redis; we expose site threshold via ngx.ctx for l7_attack if needed
-    ngx.ctx.shield_attack_mode = mode
-    ngx.ctx.shield_attack_threshold_rpm = tonumber(settings.attackThresholdRpm) or 3000
-    ngx.ctx.shield_attack_multiple = tonumber(settings.attackMultiple) or 5
-end
-
 --- Main access-phase entry. Returns true if request was refused (exited).
 function _M.run(site_id, opts)
     opts = opts or {}
@@ -567,10 +593,12 @@ function _M.run(site_id, opts)
             refuse(0, "direct_ip", 444, { detail = host })
             return true
         end
+        -- A trap path on an unknown host is refused, but not banned: with no
+        -- site the ban would apply to every site on this edge.
         local uri0 = ngx.var.request_uri or ngx.var.uri or ""
         local ok0, m0 = pcall(ngx.re.find, uri0, TRAP_RE, "jo")
         if ok0 and m0 then
-            refuse(0, "trap", 444, { detail = "trap path", ban_ttl = 120 * 60 })
+            refuse(0, "trap", 444, { detail = "trap path" })
             return true
         end
         return false
@@ -578,9 +606,13 @@ function _M.run(site_id, opts)
 
     local doc = shield_config.get(site_id)
     local settings = doc.settings or {}
-    map_attack_mode(settings)
+    -- Shield add-on with the Xtream profile (the only profile so far).
+    local xtream = settings.enabled == true and (settings.profile or "xtream") == "xtream"
 
     if whitelisted then
+        if not xtream then
+            return false
+        end
         -- still honour permanent user blocks / closed
         local username = shield_xtream.username()
         local blocked, why = user_blocked(doc, username)
@@ -629,8 +661,8 @@ function _M.run(site_id, opts)
         end
     end
 
-    -- Rate limit on API paths
-    if shield_xtream.is_api_path(uri) then
+    -- Rate limit on Xtream API paths
+    if xtream and shield_xtream.is_api_path(uri) then
         local over, do_ban, ban_ttl = track_rate(site_id, ip, settings)
         if over then
             if do_ban then
@@ -706,6 +738,28 @@ function _M.run(site_id, opts)
         return true
     end
 
+    -- Smart signals: light UA churn sample (general rule; off by default)
+    local d = dict()
+    if d and settings.smartMode and settings.smartMode ~= "off" then
+        local ua = ngx.var.http_user_agent or ""
+        local ua_key = "ua:" .. site_id .. ":" .. ip
+        local prev = d:get(ua_key)
+        if prev and prev ~= ua and ua ~= "" then
+            local churn = d:incr("uac:" .. site_id .. ":" .. ip, 1, 0, 600) or 1
+            if churn >= 8 then
+                smart_score_and_maybe_ban(site_id, ip, settings, { ua_churn = true })
+            end
+        end
+        -- Skip the shared-dict write when the UA is unchanged (common case).
+        if ua ~= "" and prev ~= ua then
+            d:set(ua_key, ua, 600)
+        end
+    end
+
+    if not xtream then
+        return false
+    end
+
     local username = shield_xtream.username()
 
     -- User blocks / closed
@@ -738,6 +792,7 @@ function _M.run(site_id, opts)
         local hit, ban, n = mac_scan_check(site_id, ip, mac, settings)
         if hit then
             refuse(site_id, "mac_scan", 444, {
+                username = username,
                 detail = "mac_count=" .. tostring(n),
                 ban_ttl = ban,
             })
@@ -755,24 +810,6 @@ function _M.run(site_id, opts)
                 detail = "per_" .. tostring(kind),
             })
             return true
-        end
-    end
-
-    -- Smart signals from trap-like / rate already handled; light UA churn sample
-    local d = dict()
-    if d and settings.smartMode and settings.smartMode ~= "off" then
-        local ua = ngx.var.http_user_agent or ""
-        local ua_key = "ua:" .. site_id .. ":" .. ip
-        local prev = d:get(ua_key)
-        if prev and prev ~= ua and ua ~= "" then
-            local churn = d:incr("uac:" .. site_id .. ":" .. ip, 1, 0, 600) or 1
-            if churn >= 8 then
-                smart_score_and_maybe_ban(site_id, ip, settings, { ua_churn = true })
-            end
-        end
-        -- Skip the shared-dict write when the UA is unchanged (common case).
-        if ua ~= "" and prev ~= ua then
-            d:set(ua_key, ua, 600)
         end
     end
 

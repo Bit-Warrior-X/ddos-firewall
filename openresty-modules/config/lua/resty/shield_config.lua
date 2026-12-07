@@ -12,7 +12,13 @@ local FEEDS_KEY = "shield:feeds:cidrs"
 local L1_TTL = 2
 local SHM_NAME = "shield_cfg"
 
+-- Shield is an opt-in add-on: `enabled` turns on the profile's application
+-- checks (Xtream: user blocks, sharing, MAC scans, stream and API limits). The
+-- general rules (access mode, direct IP, traps, filters, ASN / nettype, smart)
+-- apply to every site and are all off until the site turns them on.
 local DEFAULT_SETTINGS = {
+    enabled = false,
+    profile = "xtream",
     tier = "full",
     attackMode = "auto",
     attackThresholdRpm = 3000,
@@ -38,14 +44,14 @@ local DEFAULT_SETTINGS = {
     macScanLimit = 10,
     macScanWindowSeconds = 60,
     macScanBanMinutes = 120,
-    smartMode = "monitor",
+    smartMode = "off",
     blockVpn = false,
     blockTor = false,
     blockDatacenter = false,
     asnAllow = {},
     asnDeny = {},
     denyDirectIp = false,
-    scanTrapEnabled = true,
+    scanTrapEnabled = false,
     scanTrapBanMinutes = 120,
 }
 
@@ -278,9 +284,10 @@ local function build_ranges(list)
 end
 
 local EMPTY_RANGES = { los = {}, his = {}, n = 0 }
+local FEED_POLL = 300
 local feed_ranges = EMPTY_RANGES
 local feed_count = 0
--- Last applied payload: an unchanged feed (the common case on every 30s poll)
+-- Last applied payload: an unchanged feed (the common case on every poll)
 -- skips the JSON decode + CIDR parse + sort (~25ms for the ~85KB live feed).
 local feed_raw, feed_list
 
@@ -293,7 +300,10 @@ local function refresh_feeds()
     if dict then
         sync_version(dict, now)
     end
-    if feed_cidrs and (now - feed_at) < 30 then
+    -- Feed changes arrive as a shield:updates invalidation; this poll is only a
+    -- safety net for a missed message, so it runs every FEED_POLL seconds
+    -- (it used to fetch the ~85KB list every 30s in every worker).
+    if feed_cidrs and (now - feed_at) < FEED_POLL then
         return
     end
     feed_at = now
