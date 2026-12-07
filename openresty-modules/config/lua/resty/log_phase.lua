@@ -17,6 +17,15 @@ do
     end
 end
 
+-- resty.site_attack (per-site Attack mode counters) is optional too.
+local site_attack_log
+do
+    local ok, site_attack = pcall(require, "resty.site_attack")
+    if ok and type(site_attack) == "table" then
+        site_attack_log = site_attack.log
+    end
+end
+
 local _M = { _VERSION = "1.0.0" }
 
 --- Locations (location_log_response.conf).
@@ -26,6 +35,9 @@ function _M.run()
     end
     request_stats.log_response()
     local status = ngx.var.status
+    if site_attack_log then
+        pcall(site_attack_log, status)
+    end
     l7_attack.record(status)
     l7_guard.log(status)
 end
