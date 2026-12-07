@@ -9,13 +9,15 @@ Sources:
   - Optional static L4_INFRA_WHITELIST_IPS
 """
 import socket
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import config
 from core.database import DatabaseManager
-from core.firewall import execute_cli_command
+from core.firewall import execute_sparta_command
 from core.redis_client import RedisClient
 
 BACKEND_WHITELIST_REASON = "L7 upstream backend"
@@ -139,23 +141,39 @@ def collect_whitelist_targets() -> List[Tuple[str, str]]:
     return [(ip, by_ip[ip]) for ip in ips]
 
 
-def _apply_live_sparta(ips: Iterable[str]) -> None:
-    """Best-effort live map update when Sparta is already running."""
+def _apply_live_sparta(ips: Iterable[str]) -> bool:
+    """Best-effort live map update when Sparta is already running.
+
+    Same ADD_ALLOW_IP / CLEAR_BLOCK_IP lines `sparta_cli` would forward, sent
+    straight to the control socket (one request per connection, as the daemon
+    handles them) instead of forking two sparta_cli processes per IP.
+    Returns True when every ADD_ALLOW_IP succeeded.
+    """
+    all_ok = True
     for ip in ips:
-        allow = execute_cli_command(["sparta_cli", "ADD_ALLOW_IP", ip])
+        allow = execute_sparta_command(["ADD_ALLOW_IP", ip])
         if allow.get("status") == "success":
             print(f"[BACKEND_WL] ADD_ALLOW_IP {ip} -> ok", flush=True)
         else:
+            all_ok = False
             # Sparta not up yet is expected; SQLite load covers cold start.
             msg = (allow.get("message") or "")[:120]
             print(f"[BACKEND_WL] ADD_ALLOW_IP {ip} skipped/failed: {msg}", flush=True)
 
-        clear = execute_cli_command(["sparta_cli", "CLEAR_BLOCK_IP", ip])
+        clear = execute_sparta_command(["CLEAR_BLOCK_IP", ip])
         if clear.get("status") == "success":
             print(f"[BACKEND_WL] CLEAR_BLOCK_IP {ip} -> ok", flush=True)
+    return all_ok
 
 
-def ensure_backend_ips_whitelisted(apply_live: bool = True) -> List[str]:
+# Last completed run: targets, whether the SQLite merge and the live push
+# succeeded, and when. Lets the license monitor's first tick reuse the boot
+# run (initializer) instead of repeating it right after.
+_last_run_lock = threading.Lock()
+_last_run: Dict[str, object] = {"targets": None, "db_ok": False, "live_ok": False, "at": 0.0}
+
+
+def ensure_backend_ips_whitelisted(apply_live: bool = True, reuse_within: float = 0.0) -> List[str]:
     """
     Merge panel backend, L7 origin, and geodb download IPs into SQLite
     white_ips (and clear matching local blocks).
@@ -163,11 +181,36 @@ def ensure_backend_ips_whitelisted(apply_live: bool = True) -> List[str]:
     Call this *before* starting/restarting Sparta so load_config populates
     allowed_ips ahead of XDP attach. When Sparta is already running, also
     push ADD_ALLOW_IP / CLEAR_BLOCK_IP.
+
+    reuse_within > 0: skip the parts a run with the same targets already
+    completed successfully less than that many seconds ago (SQLite merge;
+    live push when it succeeded for every IP). 0 (default) always runs all.
     """
     targets = collect_whitelist_targets()
     if not targets:
         print("[BACKEND_WL] No whitelist target IPs found", flush=True)
         return []
+
+    do_db = True
+    do_live = apply_live
+    if reuse_within > 0:
+        with _last_run_lock:
+            last = dict(_last_run)
+        if (
+            last["targets"] == targets
+            and (time.monotonic() - float(last["at"])) < reuse_within
+        ):
+            do_db = not last["db_ok"]
+            do_live = apply_live and not last["live_ok"]
+        if not do_db and not do_live:
+            print(
+                f"[BACKEND_WL] {len(targets)} IP(s) already whitelisted "
+                f"{time.monotonic() - float(last['at']):.0f}s ago; skipping",
+                flush=True,
+            )
+            return [ip for ip, _ in targets]
+        if not do_db:
+            print("[BACKEND_WL] SQLite whitelist unchanged since last run; live push only", flush=True)
 
     created = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     entries = [
@@ -176,30 +219,43 @@ def ensure_backend_ips_whitelisted(apply_live: bool = True) -> List[str]:
     ]
     ips = [ip for ip, _ in targets]
 
-    for ip, reason in targets:
-        print(f"[BACKEND_WL] whitelist {ip} ({reason})", flush=True)
+    db_ok = not do_db
+    if do_db:
+        for ip, reason in targets:
+            print(f"[BACKEND_WL] whitelist {ip} ({reason})", flush=True)
 
-    try:
-        DatabaseManager.init_database()
-        ok, msg = DatabaseManager.merge_whitelist(entries)
-        if ok:
-            print(f"[BACKEND_WL] {msg}", flush=True)
-        else:
-            print(f"[BACKEND_WL] merge_whitelist failed: {msg}", flush=True)
-
-        removed = DatabaseManager.remove_blocked_ips(ips)
-        if removed:
-            print(
-                f"[BACKEND_WL] Removed {removed} IP(s) from blocked_ips",
-                flush=True,
-            )
-    except Exception as exc:
-        print(f"[BACKEND_WL] SQLite update failed: {exc}", flush=True)
-
-    if apply_live:
         try:
-            _apply_live_sparta(ips)
+            DatabaseManager.init_database()
+            ok, msg = DatabaseManager.merge_whitelist(entries)
+            if ok:
+                print(f"[BACKEND_WL] {msg}", flush=True)
+            else:
+                print(f"[BACKEND_WL] merge_whitelist failed: {msg}", flush=True)
+
+            removed = DatabaseManager.remove_blocked_ips(ips)
+            if removed:
+                print(
+                    f"[BACKEND_WL] Removed {removed} IP(s) from blocked_ips",
+                    flush=True,
+                )
+            db_ok = bool(ok)
+        except Exception as exc:
+            print(f"[BACKEND_WL] SQLite update failed: {exc}", flush=True)
+
+    live_ok = False
+    if do_live:
+        try:
+            live_ok = _apply_live_sparta(ips)
         except Exception as exc:
             print(f"[BACKEND_WL] Live Sparta update failed: {exc}", flush=True)
+    elif apply_live:
+        live_ok = True  # reused: the previous run's push succeeded
+
+    with _last_run_lock:
+        if _last_run["targets"] == targets and not do_db:
+            # Partial (live-only) run: keep the earlier merge's timestamp.
+            _last_run["live_ok"] = bool(_last_run["live_ok"]) or live_ok
+        else:
+            _last_run.update(targets=targets, db_ok=db_ok, live_ok=live_ok, at=time.monotonic())
 
     return ips

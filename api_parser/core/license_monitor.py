@@ -30,6 +30,9 @@ from core.license_check import (
 )
 
 CHECK_INTERVAL_SEC = config.LICENSE_CHECK_INTERVAL
+# A backend-whitelist run with the same targets this recent (normally the
+# boot-time one in initializer) is not repeated when L4/L7 become allowed.
+WHITELIST_REUSE_SEC = 120.0
 TRANSIENT_RETRY_SEC = 5
 
 _lock = threading.Lock()
@@ -128,7 +131,9 @@ def _enforce_service_access(info: LicenseInfo) -> None:
                 suffix = " (past_due)"
             print(f"[LICENSE_MONITOR] L4 allowed; starting sparta{suffix}")
             try:
-                ensure_backend_ips_whitelisted(apply_live=False)
+                ensure_backend_ips_whitelisted(
+                    apply_live=False, reuse_within=WHITELIST_REUSE_SEC
+                )
             except Exception as exc:
                 print(f"[LICENSE_MONITOR] Backend whitelist inject failed: {exc}")
             _systemctl("start", config.SPARTA_SERVICE)
@@ -148,7 +153,9 @@ def _enforce_service_access(info: LicenseInfo) -> None:
             print(f"[LICENSE_MONITOR] L7 allowed; starting athens{suffix}")
             if l4_allowed:
                 try:
-                    ensure_backend_ips_whitelisted(apply_live=True)
+                    ensure_backend_ips_whitelisted(
+                        apply_live=True, reuse_within=WHITELIST_REUSE_SEC
+                    )
                 except Exception as exc:
                     print(f"[LICENSE_MONITOR] Origin whitelist inject failed: {exc}")
             _systemctl("start", config.L7_SERVICE)

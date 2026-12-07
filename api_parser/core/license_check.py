@@ -2,9 +2,14 @@
 """License validation: classic bridge (native) + dorian.v2 entitlements."""
 from __future__ import annotations
 
+import base64
+import calendar
 import os
+import re
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import config
 
@@ -148,6 +153,220 @@ def _snapshot_components(info: "LicenseInfo") -> Dict[str, Any]:
     return snap
 
 
+# --- Native bridge-license result cache --------------------------------------
+#
+# The native check (machine id from DMI/NIC/disk, base64 + RSA verify of the
+# bridge license, clock-rollback check, edge_clock_state update) used to run on
+# every 10 s license tick. Its outcome only changes when the license / PEM
+# files, the key-mode environment, the hardware or the clock change. The
+# result is reused while the files are unchanged, and the time-dependent part
+# of the native logic is reproduced on every call:
+#   - clock rollback against edge_clock_state (same file, same 300 s skew)
+#     -> any rollback falls through to the native call, which decides;
+#   - expiry / days_left / days_overdue from the payload's updated_at+duration;
+#   - edge_clock_state max-seen update on an active result, as native does.
+# Any status change (active <-> expired) is re-decided by the native call, and
+# the native check still runs at least every _NATIVE_MAX_AGE_SEC (hardware /
+# machine id, signature). Only status 0 / -2 results are cached, and only
+# when the Python view of the payload reproduces the native days exactly.
+_NATIVE_MAX_AGE_SEC = 600
+_NATIVE_CLOCK_SKEW_SEC = 300  # DORIAN_CLOCK_SKEW_SEC (license/embedded_pubkey.h)
+_NATIVE_DEFAULT_CLOCK_STATE = "/usr/local/share/dorian/license/edge_clock_state"
+_native_lock = threading.Lock()
+# (files key, expiry, raw native dict, monotonic time of the native call)
+_native_cache: Optional[Tuple[Any, int, Dict[str, Any], float]] = None
+_LLONG_RE = re.compile(rb"\s*([+-]?[0-9]+)")
+_INT_RE = re.compile(r"\s*([+-]?[0-9]+)")
+
+
+def _stat_key(path, follow: bool = True):
+    try:
+        st = os.stat(path) if follow else os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _native_files_key() -> Tuple:
+    lic = os.environ.get("LICENSE_PATH")
+    pub = os.environ.get("PUBKEY_PATH")
+    mode = os.environ.get("DORIAN_LICENSE_KEY_MODE")
+    return (
+        lic, pub, mode,
+        _stat_key(lic, follow=False) if lic else None,
+        _stat_key(lic) if lic else None,
+        _stat_key(pub) if pub else None,
+    )
+
+
+def _clock_state_path(lic_path) -> str:
+    """dorian_clock_state_path(): edge_clock_state next to LICENSE_PATH."""
+    if not lic_path:
+        return _NATIVE_DEFAULT_CLOCK_STATE
+    slash = lic_path.rfind("/")
+    if slash < 0:
+        return "edge_clock_state"
+    if len(os.fsencode(lic_path[:slash])) + 18 >= 512:
+        return _NATIVE_DEFAULT_CLOCK_STATE
+    return lic_path[:slash] + "/edge_clock_state"
+
+
+def _read_max_seen_clock(path: str) -> int:
+    """dorian_read_max_seen_clock(): fscanf("%lld"), 0 when missing/unparsable."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return 0
+    m = _LLONG_RE.match(head)
+    if not m:
+        return 0
+    return max(-(2 ** 63), min(2 ** 63 - 1, int(m.group(1))))
+
+
+def _write_max_seen_clock(path: str, now: int) -> None:
+    """dorian_write_max_seen_clock(): only ever moves forward."""
+    if now <= 0 or now <= _read_max_seen_clock(path):
+        return
+    try:
+        with open(path, "w") as handle:
+            handle.write(f"{now}\n")
+    except OSError:
+        pass
+
+
+def _payload_raw(text: str) -> Optional[str]:
+    """extract_payload_raw(): first balanced {...} after the "payload" key."""
+    kpos = text.find('"payload"')
+    if kpos < 0:
+        return None
+    pos = text.find("{", kpos)
+    if pos < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(pos, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[pos:i + 1]
+    return None
+
+
+def _value_after_key(text: str, key: str) -> Optional[str]:
+    """find_key(): text after the first `"key"` that is followed by a colon."""
+    quoted = '"' + key + '"'
+    start = 0
+    while True:
+        p = text.find(quoted, start)
+        if p < 0:
+            return None
+        q = p + len(quoted)
+        while q < len(text) and text[q].isspace():
+            q += 1
+        if q < len(text) and text[q] == ":":
+            return text[q + 1:]
+        start = p + 1
+
+
+def _bridge_expiry(lic_path: str) -> Optional[int]:
+    """Expiry (updated_at + duration days) as the native check computes it."""
+    try:
+        with open(lic_path, "rb") as handle:
+            raw = handle.read()
+        doc = base64.b64decode(raw.strip()).decode("utf-8")
+        payload = _payload_raw(doc)
+        if payload is None:
+            return None
+        rest = _value_after_key(payload, "updated_at")
+        if rest is None or not rest.lstrip().startswith('"'):
+            return None
+        rest = rest.lstrip()[1:]
+        end = rest.find('"')
+        if end < 0 or "\\" in rest[:end]:
+            return None
+        created = calendar.timegm(time.strptime(rest[:end], "%Y-%m-%dT%H:%M:%SZ"))
+        duration = 0
+        rest = _value_after_key(payload, "duration")
+        if rest is not None:
+            m = _INT_RE.match(rest)
+            if m:
+                duration = int(m.group(1))
+        return int(created) + duration * 86400
+    except Exception:
+        return None
+
+
+def _days_from_expiry(expiry: int, now: int) -> Tuple[int, int, int]:
+    """(status, days_left, days_overdue) exactly as validate_license_common()."""
+    if now >= expiry:
+        overdue = (now - expiry + 86399) // 86400
+        return STATUS_EXPIRED, 0, max(1, overdue)
+    return STATUS_OK, max(0, (expiry - now + 86399) // 86400), 0
+
+
+def _native_call_and_cache(key: Tuple) -> Dict[str, Any]:
+    global _native_cache
+
+    _native_cache = None
+    t0 = int(time.time())
+    raw = dict(_native_get_license_info())
+    t1 = int(time.time())
+    status = int(raw.get("status", -1))
+    lic = key[0]
+    if status in (STATUS_OK, STATUS_EXPIRED) and lic and t0 == t1:
+        expiry = _bridge_expiry(lic)
+        if expiry is not None:
+            expect = _days_from_expiry(expiry, t0)
+            got = (status, int(raw.get("days_left") or 0), int(raw.get("days_overdue") or 0))
+            # Cache only when the files did not change during the call and the
+            # Python view of the payload reproduces the native result.
+            if expect == got and _native_files_key() == key:
+                _native_cache = (key, expiry, raw, time.monotonic())
+    return raw
+
+
+def _native_license_info() -> Dict[str, Any]:
+    """_native_get_license_info(), reusing an unchanged file's verify result."""
+    with _native_lock:
+        key = _native_files_key()
+        cached = _native_cache
+        if (
+            cached is None
+            or cached[0] != key
+            or (time.monotonic() - cached[3]) >= _NATIVE_MAX_AGE_SEC
+        ):
+            return _native_call_and_cache(key)
+        _key, expiry, raw, _at = cached
+        now = int(time.time())
+        clock_path = _clock_state_path(key[0])
+        max_seen = _read_max_seen_clock(clock_path)
+        if max_seen > 0 and now > 0 and now + _NATIVE_CLOCK_SKEW_SEC < max_seen:
+            return _native_call_and_cache(key)  # clock rollback: native decides
+        status, days_left, days_overdue = _days_from_expiry(expiry, now)
+        if status != int(raw["status"]):
+            return _native_call_and_cache(key)  # active <-> expired: native decides
+        if status == STATUS_OK:
+            _write_max_seen_clock(clock_path, now)
+        out = dict(raw)
+        out["days_left"] = days_left
+        out["days_overdue"] = days_overdue
+        return out
+
+
 def get_license_info(*, materialize: bool = True) -> LicenseInfo:
     """
     Validate classic bridge via native RSA, then project dorian.v2 file status.
@@ -165,8 +384,19 @@ def get_license_info(*, materialize: bool = True) -> LicenseInfo:
             "core._license_native is not built; run api_parser/build.sh to compile the extension"
         )
 
+    from core.license_token import begin_snapshot, end_snapshot
+
+    # One consistent view of the key set / site files for this evaluation.
+    begin_snapshot()
+    try:
+        return _get_license_info(materialize)
+    finally:
+        end_snapshot()
+
+
+def _get_license_info(materialize: bool) -> LicenseInfo:
     _ensure_license_env()
-    raw = _native_get_license_info()
+    raw = _native_license_info()
     status = int(raw["status"])
     days_left = int(raw.get("days_left") or 0)
     days_overdue = int(raw.get("days_overdue") or 0)

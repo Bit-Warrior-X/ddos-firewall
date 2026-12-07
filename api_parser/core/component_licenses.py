@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat as stat_mod
 import tempfile
 import threading
 import time
@@ -22,6 +23,7 @@ from core.license_token import (
     is_dorian_v2_token,
     parse_and_verify,
     public_keys_signature,
+    snapshot_memo,
     timeline_state,
 )
 
@@ -32,20 +34,37 @@ STATE_MISSING = "missing"
 STATE_MANIPULATED = "manipulated"
 
 
+# Path objects for the configured root, rebuilt only when the setting changes
+# (these helpers run dozens of times per license tick).
+_root_paths: Tuple[Any, ...] = (None,)
+
+
+def _paths() -> Tuple[Any, ...]:
+    global _root_paths
+    raw = getattr(config, "COMPONENT_LICENSES_DIR", "/usr/local/share/dorian/licenses")
+    cached = _root_paths
+    if cached[0] is not None and cached[0] == raw:
+        return cached
+    root = Path(raw)
+    cached = (raw, root, root / "components", root / "sites", root / "edge.dlic")
+    _root_paths = cached
+    return cached
+
+
 def licenses_root() -> Path:
-    return Path(getattr(config, "COMPONENT_LICENSES_DIR", "/usr/local/share/dorian/licenses"))
+    return _paths()[1]
 
 
 def components_dir() -> Path:
-    return licenses_root() / "components"
+    return _paths()[2]
 
 
 def sites_dir() -> Path:
-    return licenses_root() / "sites"
+    return _paths()[3]
 
 
 def edge_dlic_path() -> Path:
-    return licenses_root() / "edge.dlic"
+    return _paths()[4]
 
 
 def bridge_lic_path() -> Path:
@@ -56,8 +75,29 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _dirs_ok(paths) -> bool:
+    """All paths are directories with mode 0700 (one stat each)."""
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if not stat_mod.S_ISDIR(st.st_mode) or stat_mod.S_IMODE(st.st_mode) != 0o700:
+            return False
+    return True
+
+
 def ensure_license_dirs() -> None:
     root = licenses_root()
+    # Runs several times per license tick: three stats when nothing to fix,
+    # none when already checked in this snapshot.
+    memo = snapshot_memo()
+    if memo is not None and memo.get("dirs_ok"):
+        return
+    if _dirs_ok((root, components_dir(), sites_dir())):
+        if memo is not None:
+            memo["dirs_ok"] = True
+        return
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     components_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
     sites_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -125,16 +165,44 @@ def _read_machine_id() -> str:
     return ""
 
 
+# (classic lstat, classic target, bridge) stat keys of the last verified-good
+# license.lic -> bridge.lic symlink. While none of them changed the link still
+# resolves to the bridge file and the realpath() walks are skipped.
+_bridge_link_ok: Optional[Tuple] = None
+
+
+def _bridge_link_key(classic: Path, bridge: Path) -> Optional[Tuple]:
+    try:
+        lst = os.lstat(classic)
+        if not stat_mod.S_ISLNK(lst.st_mode):
+            return None
+        tgt = os.stat(classic)
+        bst = os.stat(bridge)
+    except OSError:
+        return None
+    return (
+        (lst.st_dev, lst.st_ino, lst.st_mtime_ns, lst.st_ctime_ns),
+        (tgt.st_dev, tgt.st_ino),
+        (bst.st_dev, bst.st_ino),
+        str(classic), str(bridge),
+    )
+
+
 def ensure_bridge_symlink() -> None:
     """Keep LICENSE_PATH compat: license/license.lic -> licenses/bridge.lic."""
+    global _bridge_link_ok
     bridge = bridge_lic_path()
     classic = Path(config.LICENSE_FILE)
+    link_key = _bridge_link_key(classic, bridge)
+    if link_key is not None and link_key == _bridge_link_ok:
+        return
     classic.parent.mkdir(parents=True, exist_ok=True)
     if not bridge.exists():
         return
     try:
         if classic.is_symlink() or classic.exists():
             if classic.is_symlink() and os.path.realpath(classic) == os.path.realpath(bridge):
+                _bridge_link_ok = link_key
                 return
             if classic.exists() and not classic.is_symlink():
                 # One-time migrate classic file into bridge if bridge missing was false —
@@ -159,11 +227,16 @@ def write_bridge_license(content: str) -> None:
 
 def migrate_classic_to_bridge_if_needed() -> None:
     """On upgrade: move license/license.lic file into licenses/bridge.lic + symlink."""
+    memo = snapshot_memo()
+    if memo is not None and memo.get("bridge_ok"):
+        return
     ensure_license_dirs()
     classic = Path(config.LICENSE_FILE)
     bridge = bridge_lic_path()
     if bridge.is_file():
         ensure_bridge_symlink()
+        if memo is not None:
+            memo["bridge_ok"] = True
         return
     if classic.is_file() and not classic.is_symlink():
         try:
@@ -172,9 +245,35 @@ def migrate_classic_to_bridge_if_needed() -> None:
             return
 
 
+# Stat key of (licenses root, sites dir, the *.lic files kept) after the last
+# clean pass. Creating, renaming or deleting an entry changes a directory's
+# mtime, rewriting a kept sites/*.lic changes its own key: either re-runs it.
+_legacy_clean_key: Optional[Tuple] = None
+
+
+def _legacy_scan_key(root: Path, keep: Tuple) -> Optional[Tuple]:
+    try:
+        rst = os.stat(root)
+        sst = os.stat(sites_dir())
+        kept = tuple(
+            (p, os.stat(p).st_ino, os.stat(p).st_mtime_ns, os.stat(p).st_ctime_ns)
+            for p in keep
+        )
+    except OSError:
+        return None
+    return (
+        str(root), (rst.st_ino, rst.st_mtime_ns, rst.st_ctime_ns),
+        (sst.st_ino, sst.st_mtime_ns, sst.st_ctime_ns), kept,
+    )
+
+
 def remove_legacy_plaintext_components() -> None:
     """Delete old cleartext JSON component/site .lic files (not .dlic / bridge)."""
+    global _legacy_clean_key
     root = licenses_root()
+    prev = _legacy_clean_key
+    if prev is not None and _legacy_scan_key(root, tuple(k[0] for k in prev[3])) == prev:
+        return
     for name in ("node.lic", "sparta.lic", "athens.lic"):
         path = root / name
         if path.is_file():
@@ -194,6 +293,10 @@ def remove_legacy_plaintext_components() -> None:
                     path.unlink()
                 except OSError:
                     pass
+    keep: List[str] = []
+    if sites_dir().is_dir():
+        keep = sorted(str(p) for p in sites_dir().glob("*.lic"))
+    _legacy_clean_key = _legacy_scan_key(root, tuple(keep))
 
 
 @dataclass(frozen=True)
@@ -322,6 +425,18 @@ def clear_component_files() -> None:
 
 
 def list_site_license_ids() -> List[int]:
+    memo = snapshot_memo()
+    if memo is not None:
+        hit = memo.get("site_ids")
+        if hit is not None:
+            return list(hit)
+    ids = _list_site_license_ids()
+    if memo is not None:
+        memo["site_ids"] = tuple(ids)
+    return ids
+
+
+def _list_site_license_ids() -> List[int]:
     out: List[int] = []
     directory = sites_dir()
     if not directory.is_dir():

@@ -167,7 +167,10 @@ def set_socket_protection(
     return execute_cli_command(command_args)
 
 def health_check() -> Dict[str, str]:
-    """Perform firewall health check."""
-    command_args = ['sparta_cli', 'HEALTH_CHECK']
-    return execute_cli_command(command_args)
+    """Perform firewall health check.
+
+    `sparta_cli HEALTH_CHECK` only forwards the line to the control socket;
+    ask the socket directly (same reply, "Firewall is not running" when down).
+    """
+    return execute_sparta_command(['HEALTH_CHECK'])
 

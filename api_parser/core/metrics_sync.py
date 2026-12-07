@@ -10,6 +10,7 @@ panel gets ~1 L4 point/minute and the feed can keep up with realtime.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import threading
@@ -251,6 +252,41 @@ def _aggregate_minute(minute: int, second_ts: List[int]) -> Tuple[bool, Any]:
     return True, payload
 
 
+def _stamps_newer(data: Any, last: int) -> List[int]:
+    """Sorted unique int timestamps > `last` from an Athens /timestamps list.
+
+    Each endpoint lists its whole closed-bucket history (~1440 entries) every
+    tick and only the newest one or two are past the cursor. When every entry
+    is an ASCII digit string as wide as str(last) (the normal case), string
+    order is numeric order, so the list is sorted and bisected in C and only
+    the newer entries are converted. Anything else takes the int() loop.
+    """
+    last_s = str(last)
+    if isinstance(data, list) and data and last > 0:
+        try:
+            joined = "".join(data)
+        except TypeError:
+            joined = None
+        if (
+            joined is not None
+            and joined.isascii()
+            and joined.isdigit()
+            and set(map(len, data)) == {len(last_s)}
+        ):
+            ordered = sorted(data)
+            tail = ordered[bisect.bisect_right(ordered, last_s):]
+            return sorted({int(raw) for raw in tail})
+    newer = set()
+    for raw in data:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > last:
+            newer.add(value)
+    return sorted(newer)
+
+
 def _new_timestamps(all_ts: List[int], last: int, limit: int) -> List[int]:
     newer = [ts for ts in all_ts if ts > last]
     if len(newer) > limit:
@@ -432,15 +468,8 @@ def _collect_athens(items: List[Dict[str, Any]]) -> List[Tuple[str, str, int]]:
         ok, data = list_closed_timestamps(endpoint)
         if not ok or not isinstance(data, list):
             continue
-        stamps: List[int] = []
-        for raw in data:
-            try:
-                stamps.append(int(raw))
-            except (TypeError, ValueError):
-                continue
-        stamps = sorted(set(stamps))
         last = _last_ts("athens", endpoint)
-        for ts in _new_timestamps(stamps, last, _bucket_limit(last)):
+        for ts in _new_timestamps(_stamps_newer(data, last), last, _bucket_limit(last)):
             ok_b, body = _get_json(f"/{endpoint}", {"timestamp": ts})
             if not ok_b:
                 print(

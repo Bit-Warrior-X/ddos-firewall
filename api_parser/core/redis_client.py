@@ -4,7 +4,7 @@ import redis
 import json
 import time
 from datetime import datetime
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Optional, Tuple
 import config
 
 # One process-wide connection pool. Building redis.Redis(unix_socket_path=...)
@@ -857,11 +857,32 @@ class RedisClient:
         except Exception as e:
             return False, str(e)
 
+    # (raw Redis value, deduped rows) of the last get_edge_listeningports_deduped().
+    # The panel has stored thousands of rows for a handful of ports; parsing and
+    # deduping them was most of every edge_list_sync tick while the value is
+    # unchanged.
+    _listeningports_dedup_cache = None
+
     @staticmethod
     def get_edge_listeningports_deduped() -> List[Dict]:
         """Edge listening ports with one row per (port, protocol)."""
         from core.listening_ports import normalize_api_ports
-        return normalize_api_ports(RedisClient.get_edge_listeningports())[0]
+        try:
+            raw = RedisClient.get_client().get(RedisClient.EDGE_LISTENINGPORTS_KEY)
+        except Exception:
+            return []
+        if not raw:
+            return []
+        cached = RedisClient._listeningports_dedup_cache
+        if cached is not None and cached[0] == raw:
+            return [dict(row) for row in cached[1]]
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return []
+        rows = normalize_api_ports(obj if isinstance(obj, list) else [])[0]
+        RedisClient._listeningports_dedup_cache = (raw, [dict(row) for row in rows])
+        return rows
 
     @staticmethod
     def get_edge_listeningports() -> List[Dict]:

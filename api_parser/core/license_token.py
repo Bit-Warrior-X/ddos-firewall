@@ -38,6 +38,43 @@ def _b64url_decode(text: str) -> bytes:
     return base64.urlsafe_b64decode((text + pad).encode("ascii"))
 
 
+# Resolved once: Path(__file__).resolve() is an lstat per path component and
+# _public_key_paths() runs several times per license tick.
+try:
+    _ANGELOS_ROOT: Optional[Path] = Path(__file__).resolve().parents[1]
+except Exception:
+    _ANGELOS_ROOT = None
+
+
+# --- Per-snapshot memo -------------------------------------------------------
+# One license evaluation (license_check.get_license_info) verifies the edge,
+# component and site tokens, and each verify used to re-stat the whole key set.
+# Inside a snapshot scope the key-set signature is taken once (per thread);
+# outside a scope nothing is memoized, so deploy/route paths see every change.
+_scope = threading.local()
+
+
+def begin_snapshot() -> None:
+    depth = getattr(_scope, "depth", 0)
+    if depth == 0:
+        _scope.memo = {}
+    _scope.depth = depth + 1
+
+
+def end_snapshot() -> None:
+    depth = getattr(_scope, "depth", 0) - 1
+    _scope.depth = max(0, depth)
+    if depth <= 0:
+        _scope.memo = None
+
+
+def snapshot_memo() -> Optional[Dict[str, Any]]:
+    """The current thread's snapshot memo, or None outside begin/end_snapshot()."""
+    if getattr(_scope, "depth", 0) > 0:
+        return _scope.memo
+    return None
+
+
 def _public_key_paths() -> List[Path]:
     """Candidate verify-key paths, in priority order.
 
@@ -54,11 +91,8 @@ def _public_key_paths() -> List[Path]:
         if part:
             paths.append(Path(part))
     # Packaged with Angelos payload (platform key after cutover)
-    try:
-        angelos_root = Path(__file__).resolve().parents[1]
-        paths.append(angelos_root / "platform_public_key.pem")
-    except Exception:
-        pass
+    if _ANGELOS_ROOT is not None:
+        paths.append(_ANGELOS_ROOT / "platform_public_key.pem")
     base = Path(getattr(config, "BASE_LICENSE_DIR", "/usr/local/share/dorian/license"))
     paths.append(base / "platform_public_key.pem")
     paths.append(base / "server_public_key.pem")
@@ -159,6 +193,9 @@ def track_pubkey_rotation(now: Optional[float] = None) -> bool:
                 "new_sha256": hashlib.sha256(current).hexdigest(),
             }).encode("utf-8"))
             _atomic_write(seen, current)
+            memo = snapshot_memo()
+            if memo is not None:
+                memo.pop("keys_sig", None)  # prev PEM/meta just appeared
         except OSError as exc:
             print(f"[LICENSE] public key rotation bookkeeping failed: {exc}", flush=True)
             return False
@@ -216,9 +253,17 @@ def _load_prev_keys() -> List[Any]:
 
 def public_keys_signature() -> Tuple:
     """Cheap stat-based fingerprint of the verify-key set (changes on rotate)."""
+    memo = snapshot_memo()
+    if memo is not None:
+        hit = memo.get("keys_sig")
+        if hit is not None:
+            return hit
     sig = [_stat_sig(path) for path in _public_key_paths()]
     sig.append(("prev",) + _prev_key_state())
-    return tuple(sig)
+    result = tuple(sig)
+    if memo is not None:
+        memo["keys_sig"] = result
+    return result
 
 
 _KEYS_CACHE: Optional[Tuple[Tuple, List[Any]]] = None
