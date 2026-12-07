@@ -56,7 +56,9 @@ extensions = [
             os.path.join(EBPF_DIR, "userspace/include"),
             EBPF_DIR,
         ],
-        libraries=["crypto"],
+        # ebpf_firewall_utils.c reads BPF maps (bpf_map_lookup_elem/_batch),
+        # so the module needs libbpf like Sparta; without it the import fails.
+        libraries=["crypto", "bpf"],
         extra_compile_args=[
             "-include",
             os.path.join(EBPF_DIR, "common.h"),
