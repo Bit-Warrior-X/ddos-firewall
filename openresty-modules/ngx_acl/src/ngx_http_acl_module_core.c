@@ -19,9 +19,9 @@ static ngx_int_t ngx_http_acl_handler_check_request_freq(ngx_http_request_t* r, 
 static ngx_int_t ngx_http_acl_handler_check_asn(ngx_http_request_t* r, comparative_expression_t * exp_node);
 static ngx_int_t ngx_http_acl_handler_check_response_freq(ngx_http_request_t* r, comparative_expression_t * exp_node);
 
-static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index);
-static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index);
-static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index);
+static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval);
+static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval);
+static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval);
 static ngx_int_t evaluate_acl_rule(ngx_http_request_t* r, acl_rule_t * acl_rule);
 
 
@@ -1848,6 +1848,32 @@ static void acl_refresh_worker_rules(server_acl_rule_t *srv, ngx_log_t *log)
     acl_worker_rules.valid = 1;
 }
 
+/*
+ * Short-circuit: once an AND term is false (or an OR expression true), the
+ * remaining factors are walked with eval == 0 instead of being evaluated.
+ * They used to be evaluated anyway (regex, GeoIP lookups, frequency-table
+ * locks) only to have their result thrown away, so every Host-scoped merged
+ * rule of every site ran in full for every request. The walk is unchanged,
+ * so malformed rules still fail the same way, and a skipped node returns
+ * FAIL exactly when its handler would have: the frequency handlers return
+ * FAIL for a value that does not parse; no handler has side effects.
+ */
+static int acl_rule_node_static_result(comparative_expression_t *exp_node)
+{
+    if (exp_node == NULL || exp_node->exp_str == NULL)
+        return NGX_HTTP_ACL_FALSE;
+    if (exp_node->field == Field_Request_Frequency) {
+        request_freq_t req_freq;
+        if (parse_request_frequency_value(exp_node->exp_str, &req_freq) == NGX_HTTP_ACL_FAIL)
+            return NGX_HTTP_ACL_FAIL;
+    } else if (exp_node->field == Field_Burst_Frequency) {
+        burst_freq_t burst_freq;
+        if (parse_burst_frequency_value(exp_node->exp_str, &burst_freq) != NGX_HTTP_ACL_SUCCESS)
+            return NGX_HTTP_ACL_FAIL;
+    }
+    return NGX_HTTP_ACL_FALSE;
+}
+
 static ngx_int_t evaluate_acl_rule(ngx_http_request_t* r, acl_rule_t * acl_rule)
 {       
     if (r == NULL || acl_rule == NULL) {
@@ -1859,7 +1885,7 @@ static ngx_int_t evaluate_acl_rule(ngx_http_request_t* r, acl_rule_t * acl_rule)
     
     int cur_index = 0;
     ngx_int_t result = NGX_HTTP_ACL_FALSE;
-    result = acl_rule_node_parse_expression(r, acl_rule->acl_rule_node_list, acl_rule->acl_rule_node_list_count, &cur_index);
+    result = acl_rule_node_parse_expression(r, acl_rule->acl_rule_node_list, acl_rule->acl_rule_node_list_count, &cur_index, 1);
     ngx_log_debug(NGX_LOG_DEBUG_CORE, r->connection->log, 0, "ngx_http_acl: evaluate_acl_rule returns %d", (int)result);
 
     if (result != NGX_HTTP_ACL_FAIL) {
@@ -1872,9 +1898,9 @@ static ngx_int_t evaluate_acl_rule(ngx_http_request_t* r, acl_rule_t * acl_rule)
     return result;
 }
 
-static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index) {
+static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval) {
     ngx_log_debug(NGX_LOG_DEBUG_CORE, r->connection->log, 0, "Input acl_rule_node_parse_expression cur_index is %d", *cur_index);
-    int result = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+    int result = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, eval);
     if (result == NGX_HTTP_ACL_FAIL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_expression returns NGX_HTTP_ACL_FAIL and cur_index is %d", *cur_index);
         return NGX_HTTP_ACL_FAIL;
@@ -1889,7 +1915,7 @@ static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t
         if (result == NGX_HTTP_ACL_TRUE) {
             while (acl_rule_node_list[*cur_index].type == ACL_RULE_TOKEN_OR) {
                 *cur_index = (*cur_index + 1);
-                int ret = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+                int ret = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, 0);
                 if (ret == NGX_HTTP_ACL_FAIL) {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_expression returns NGX_HTTP_ACL_FAIL and cur_index is %d", *cur_index);
                     return NGX_HTTP_ACL_FAIL;
@@ -1909,7 +1935,7 @@ static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t
             return NGX_HTTP_ACL_FAIL;
         }
         
-        int rhs = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+        int rhs = acl_rule_node_parse_term(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, eval);
         if (rhs == NGX_HTTP_ACL_FAIL) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_expression returns NGX_HTTP_ACL_FAIL and cur_index is %d", *cur_index);
             return NGX_HTTP_ACL_FAIL;
@@ -1921,10 +1947,10 @@ static int acl_rule_node_parse_expression(ngx_http_request_t* r, acl_rule_node_t
     return result;
 }
 
-static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index) {
+static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval) {
     ngx_log_debug(NGX_LOG_DEBUG_CORE, r->connection->log, 0, "Input acl_rule_node_parse_term cur_index is %d", *cur_index);
 
-    int result = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+    int result = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, eval);
     if (result == NGX_HTTP_ACL_FAIL) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_term returns  %d and cur_index is %d", NGX_HTTP_ACL_FAIL, *cur_index);
         return NGX_HTTP_ACL_FAIL;
@@ -1943,7 +1969,7 @@ static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "In acl_rule_node_parse_term() current_token_index exceeds acl_rule_node_list_count");
                     return NGX_HTTP_ACL_FAIL;
                 }
-                int ret = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+                int ret = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, 0);
                 if (ret == NGX_HTTP_ACL_FAIL) {
                     ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_term returns NGX_HTTP_ACL_FAIL and cur_index is %d", *cur_index);
                     return NGX_HTTP_ACL_FAIL;
@@ -1957,7 +1983,7 @@ static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "In acl_rule_node_parse_term() current_token_index exceeds acl_rule_node_list_count");
             return NGX_HTTP_ACL_FAIL;
         }
-        int rhs = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+        int rhs = acl_rule_node_parse_factor(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, eval);
         if (rhs == NGX_HTTP_ACL_FAIL) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "acl_rule_node_parse_term returns NGX_HTTP_ACL_FAIL and cur_index is %d", *cur_index);
             return NGX_HTTP_ACL_FAIL;
@@ -1968,7 +1994,7 @@ static int acl_rule_node_parse_term(ngx_http_request_t* r, acl_rule_node_t * acl
     return result;
 }
 
-static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index) {
+static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * acl_rule_node_list, int acl_rule_node_list_count, int *cur_index, int eval) {
     ngx_log_debug(NGX_LOG_DEBUG_CORE, r->connection->log, 0, "Input acl_rule_node_parse_factor cur_index is %d", *cur_index);
     
     if (*cur_index >= acl_rule_node_list_count) {
@@ -1977,13 +2003,14 @@ static int acl_rule_node_parse_factor(ngx_http_request_t* r, acl_rule_node_t * a
     }
     
     if (acl_rule_node_list[*cur_index].type == ACL_RULE_TOKEN_NODE) {
-        int result = ngx_http_acl_calc_comparative_expression(r, acl_rule_node_list[*cur_index].exp_node);
+        int result = eval ? ngx_http_acl_calc_comparative_expression(r, acl_rule_node_list[*cur_index].exp_node)
+                          : acl_rule_node_static_result(acl_rule_node_list[*cur_index].exp_node);
         *cur_index = (*cur_index + 1);
         ngx_log_debug(NGX_LOG_DEBUG_CORE, r->connection->log, 0, "acl_rule_node_parse_factor returns %d and cur_index is %d", (int)result, *cur_index);
         return result;
     } else if (acl_rule_node_list[*cur_index].type == ACL_RULE_TOKEN_LPAREN) {
         *cur_index = (*cur_index + 1);
-        int result = acl_rule_node_parse_expression(r, acl_rule_node_list, acl_rule_node_list_count, cur_index);
+        int result = acl_rule_node_parse_expression(r, acl_rule_node_list, acl_rule_node_list_count, cur_index, eval);
 
         if (*cur_index >= acl_rule_node_list_count) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0, "In acl_rule_node_parse_factor() current_token_index exceeds acl_rule_node_list_count");

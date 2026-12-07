@@ -80,7 +80,8 @@ local function mark_once(stats_cache, key, interval)
     return seen:add(key, true, interval * 2)
 end
 
-local function mark_blocked_ip(stats_cache, interval, country, site_id, rule_type, rule_id)
+local function mark_blocked_ip(stats_cache, country, site_id, rule_type, rule_id)
+    local interval = stats_interval()
     local sid = site_id and tostring(site_id) or "0"
     local bucket = math.floor(ngx.now() / interval) * interval
     stats_cache:incr("blocked_request_count", 1, 0)
@@ -111,8 +112,8 @@ local function check_temporaryblacklist()
         return false
     end
 
-    local uri = ngx.var.request_uri or ngx.var.uri or ""
-    if not temp_blacklist.check(ip, uri) then
+    -- $request_uri is read by check() only if this IP has entries.
+    if not temp_blacklist.check(ip) then
         return false
     end
 
@@ -226,7 +227,7 @@ local function literal_path_pattern(request_uri)
     return "^" .. path:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?%{%}|\\]", "\\%0") .. "(\\?|$)"
 end
 
-local function mark_block(stats_cache, interval, site_id, rule_id, action)
+local function mark_block(stats_cache, site_id, rule_id, action)
     local country = geo_lookup.country()
     ngx.var.acl_blocked = 1
     ngx.var.acl_rule_id = RULE_NAMES[rule_id] or tostring(rule_id)
@@ -238,7 +239,7 @@ local function mark_block(stats_cache, interval, site_id, rule_id, action)
         rule_type = WAF_RULE_TYPES[rule_id] or WAF_RULE_TYPE_OTHER
         waf_rule_id = matched_rule_id()
     end
-    mark_blocked_ip(stats_cache, interval, country, site_id, rule_type, waf_rule_id)
+    mark_blocked_ip(stats_cache, country, site_id, rule_type, waf_rule_id)
 
     if action == "drop_block" then
         add_temporaryblacklist(
@@ -252,31 +253,31 @@ end
 
 -- Module-level (no per-request closures): ALLOW_RULE / ALLOW_NO_RULE return
 -- "allow" / "no_rule"; every other result is marked and ends the request.
-local function handle_result(stats_cache, interval, site_id, rule_id, ret)
+local function handle_result(stats_cache, site_id, rule_id, ret)
     if ret == ACL_RETURN_ALLOW_RULE then
         return "allow"
     elseif ret == ACL_RETURN_ALLOW_NO_RULE then
         return "no_rule"
     elseif ret == ACL_RETURN_INTERNAL_ERROR then
-        mark_block(stats_cache, interval, site_id, rule_id, "internal_error")
+        mark_block(stats_cache, site_id, rule_id, "internal_error")
         return ngx.exit(501)
     elseif ret == ACL_RETURN_NO_LICENSE then
-        mark_block(stats_cache, interval, site_id, rule_id, "no_license")
+        mark_block(stats_cache, site_id, rule_id, "no_license")
         return ngx.exit(444)
     elseif ret == ACL_RETURN_DROP then
-        mark_block(stats_cache, interval, site_id, rule_id, "drop")
+        mark_block(stats_cache, site_id, rule_id, "drop")
         return ngx.exit(444)
     elseif ret == ACL_RETURN_DROP_BLOCK then
-        mark_block(stats_cache, interval, site_id, rule_id, "drop_block")
+        mark_block(stats_cache, site_id, rule_id, "drop_block")
         return ngx.exit(444)
     elseif ret == ACL_RETURN_DENY then
-        mark_block(stats_cache, interval, site_id, rule_id, "deny")
+        mark_block(stats_cache, site_id, rule_id, "deny")
         return ngx.exit(403)
     elseif ret == ACL_RETURN_CAPTCHA_START then
-        mark_block(stats_cache, interval, site_id, rule_id, "captcha_start")
+        mark_block(stats_cache, site_id, rule_id, "captcha_start")
         return ngx.exit(403)
     else
-        mark_block(stats_cache, interval, site_id, rule_id, "unknown")
+        mark_block(stats_cache, site_id, rule_id, "unknown")
         return ngx.exit(501)
     end
 end
@@ -296,11 +297,9 @@ end
 
 function _M.run()
     local stats_cache = ngx.shared.stats_cache
-    local interval = stats_interval()
 
-    ngx.var.acl_blocked = 0
-    ngx.var.acl_ret = "0"
-    ngx.var.acl_rule_id = "-"
+    -- $acl_blocked / $acl_rule_id / $acl_ret already hold 0 / "-" / "0" here
+    -- (server-level set and http_acl_maps.conf defaults): not rewritten.
 
     -- Resolve site early; used by temp blacklist, upstream, ACL, and stats.
     local site_id = site_resolver.lookup_site_id()
@@ -308,7 +307,7 @@ function _M.run()
 
     if check_temporaryblacklist() then
         local country = geo_lookup.country()
-        mark_blocked_ip(stats_cache, interval, country, site_id, WAF_RULE_TYPE_TEMP_BLOCK, nil)
+        mark_blocked_ip(stats_cache, country, site_id, WAF_RULE_TYPE_TEMP_BLOCK, nil)
         return ngx.exit(444)
     end
 
@@ -319,7 +318,7 @@ function _M.run()
     local whitelisted = false
     do
         local ret = process_acl_id(1)
-        local res = handle_result(stats_cache, interval, site_id, 1, ret)
+        local res = handle_result(stats_cache, site_id, 1, ret)
         if res == "allow" then
             whitelisted = true
         elseif res ~= "no_rule" then
@@ -339,7 +338,7 @@ function _M.run()
     if not whitelisted then
         for rule_id = 2, 9 do
             local ret = process_acl_id(rule_id)
-            local res = handle_result(stats_cache, interval, site_id, rule_id, ret)
+            local res = handle_result(stats_cache, site_id, rule_id, ret)
             if res == "allow" then
                 break
             end

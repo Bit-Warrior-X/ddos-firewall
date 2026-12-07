@@ -253,6 +253,7 @@ function _M.lookup_site_id()
     return site_resolver.lookup_site_id()
 end
 
+--- uri: the URI to match; nil reads $request_uri, only when ip has entries.
 function _M.check(ip, uri)
     if not ip or ip == "" then
         return false
@@ -280,6 +281,9 @@ function _M.check(ip, uri)
             end
         end
         rules_cache:set(cached, rules, RULES_CACHE_TTL)
+    end
+    if uri == nil then
+        uri = ngx.var.request_uri or ngx.var.uri
     end
     return rules_match(rules, uri or "", site_resolver.lookup_site_id())
 end

@@ -54,8 +54,46 @@ local feed_cidrs = nil
 local feed_at = 0
 local started = false
 
+-- Only the subscribing worker hears shield:updates. It bumps these shm
+-- counters; every worker compares VER_KEY with the value it last saw (one shm
+-- get per VER_CHECK_INTERVAL at most) and drops its L1 / feed cache when it moved.
+--   VER_KEY      : any invalidation (site, all, feeds). The shm copy of a doc
+--                  carries the version it was loaded under (as its flags) and
+--                  is ignored once the version moves on, so a load that raced
+--                  an update can never put an older doc back.
+--   FEED_VER_KEY : feeds changed
+local VER_KEY = "cfgv:ver"
+local FEED_VER_KEY = "cfgv:feed"
+local VER_CHECK_INTERVAL = 0.01
+local seen_ver, seen_feed = nil, nil
+local ver_checked_at = -1
+
 local function shm()
     return ngx.shared[SHM_NAME]
+end
+
+--- Drop this worker's caches if another worker published an invalidation.
+--- Returns the current version (nil without the dict).
+local function sync_version(dict, now)
+    if now - ver_checked_at < VER_CHECK_INTERVAL and now >= ver_checked_at then
+        return seen_ver
+    end
+    ver_checked_at = now
+    local ver = dict:get(VER_KEY) or 0
+    if ver ~= seen_ver then
+        local first = seen_ver == nil
+        seen_ver = ver
+        l1 = {}
+        local fv = dict:get(FEED_VER_KEY) or 0
+        if fv ~= seen_feed then
+            if not first then
+                feed_cidrs = nil
+                feed_at = 0
+            end
+            seen_feed = fv
+        end
+    end
+    return ver
 end
 
 local function get_redis(timeout)
@@ -114,17 +152,25 @@ local function load_site(site_id)
     return normalize_doc(doc)
 end
 
+--- Invalidate one site's doc (site_id), every doc (nil), or the feed list
+--- ("feeds"), in all workers. Callable from any worker. A version bump retires
+--- every cached doc (each is reloaded from Redis once); updates are rare.
 local function invalidate(site_id)
-    if site_id then
-        l1[tostring(site_id)] = nil
-        local dict = shm()
-        if dict then
-            dict:delete("s:" .. tostring(site_id))
-        end
-    else
-        l1 = {}
+    local dict = shm()
+    if site_id == "feeds" then
         feed_cidrs = nil
         feed_at = 0
+        if dict then
+            dict:incr(FEED_VER_KEY, 1, 0)
+        end
+    elseif site_id then
+        l1[tostring(site_id)] = nil
+    else
+        l1 = {}
+    end
+    if dict then
+        dict:incr(VER_KEY, 1, 0)
+        ver_checked_at = -1
     end
 end
 
@@ -134,15 +180,19 @@ function _M.get(site_id)
     end
     local sid = tostring(site_id)
     local now = ngx.now()
+    local dict = shm()
+    local ver
+    if dict then
+        ver = sync_version(dict, now)
+    end
     local cached = l1[sid]
     if cached and (now - cached.at) < L1_TTL then
         return cached.doc
     end
 
-    local dict = shm()
     if dict then
-        local raw = dict:get("s:" .. sid)
-        if raw then
+        local raw, flags = dict:get("s:" .. sid)
+        if raw and (flags or 0) == ver then  -- flags 0 is returned as nil
             local doc = cjson.decode(raw)
             if doc then
                 doc = normalize_doc(doc)
@@ -160,7 +210,7 @@ function _M.get(site_id)
     if dict then
         local enc = cjson.encode(doc)
         if enc then
-            dict:set("s:" .. sid, enc, 30)
+            dict:set("s:" .. sid, enc, 30, ver)
         end
     end
     return doc
@@ -239,6 +289,10 @@ local feed_raw, feed_list
 --- breaker is honoured, and the last good list is kept on any failure.
 local function refresh_feeds()
     local now = ngx.now()
+    local dict = shm()
+    if dict then
+        sync_version(dict, now)
+    end
     if feed_cidrs and (now - feed_at) < 30 then
         return
     end
@@ -337,6 +391,10 @@ local function subscriber(premature)
                 leader.sleep(2)
             else
                 ngx.log(ngx.INFO, "shield_config: subscribed to ", CHANNEL)
+                -- Updates published while unsubscribed (startup, reload,
+                -- reconnect) were missed: drop every cached doc and the feeds.
+                invalidate(nil)
+                invalidate("feeds")
                 while not exiting() do
                     local msg, rerr = red:read_reply()
                     if not msg then
@@ -353,8 +411,7 @@ local function subscriber(premature)
                         if sid then
                             invalidate(sid)
                         elseif payload == FEEDS_KEY then
-                            feed_cidrs = nil
-                            feed_at = 0
+                            invalidate("feeds")
                         else
                             invalidate(nil)
                         end

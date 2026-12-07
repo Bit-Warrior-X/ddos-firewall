@@ -406,6 +406,14 @@ function _M.log_response()
     end
 end
 
+-- The seen_ip / seen_site_ip markers this worker has already added in the
+-- current bucket: a repeat add would fail anyway, so a returning client costs
+-- no shm lock. seen_local[ip] = { [sid] = true }. Capped so an attack with
+-- many distinct IPs falls back to the shm add instead of growing the worker.
+local SEEN_LOCAL_MAX = 20000
+local seen_local, seen_local_n, seen_local_bucket = {}, 0, nil
+local seen_ip_prefix, seen_site_prefix
+
 function _M.track_request()
     local stats_cache = ngx.shared.stats_cache
     local bucket = current_bucket()
@@ -422,12 +430,29 @@ function _M.track_request()
 
     -- Seen markers carry the bucket start so "unique in the interval" follows bucket edges.
     local ip = ngx.var.remote_addr
-    local seen = seen_dict()
-    if seen:add("seen_ip:" .. bucket .. ":" .. ip, true, STATS_INTERVAL * 2) then
-        counters:incr("ip_count", 1)
+    if bucket ~= seen_local_bucket then
+        seen_local, seen_local_n, seen_local_bucket = {}, 0, bucket
+        seen_ip_prefix = "seen_ip:" .. bucket .. ":"
+        seen_site_prefix = "seen_site_ip:" .. bucket .. ":"
     end
-    if seen:add("seen_site_ip:" .. bucket .. ":" .. sid .. ":" .. ip, true, STATS_INTERVAL * 2) then
-        counters:incr("s:" .. sid .. ":ip_count", 1)
+    local mine = seen_local[ip]
+    if not mine then
+        if seen_dict():add(seen_ip_prefix .. ip, true, STATS_INTERVAL * 2) then
+            counters:incr("ip_count", 1)
+        end
+        if seen_local_n < SEEN_LOCAL_MAX then
+            mine = {}
+            seen_local[ip] = mine
+            seen_local_n = seen_local_n + 1
+        end
+    end
+    if not (mine and mine[sid]) then
+        if seen_dict():add(seen_site_prefix .. sid .. ":" .. ip, true, STATS_INTERVAL * 2) then
+            counters:incr("s:" .. sid .. ":ip_count", 1)
+        end
+        if mine then
+            mine[sid] = true
+        end
     end
 
     bounded_incr(stats_cache, "ip_req_count:", sid, ip, 1, bucket)

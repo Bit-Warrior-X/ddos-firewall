@@ -913,6 +913,15 @@ void remove_space_in_str(char *str) {
     *dest = '\0';
 }
 
+/* ASCII A-Z folding, as make_lower_case_str() does. The compare helpers
+ * below used to lowercase pool copies of both strings on every call (two
+ * allocations per header per Host-scoped rule); they now compare in place
+ * with the same result. */
+static ngx_inline u_char acl_lower(u_char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (u_char) (c + ('a' - 'A')) : c;
+}
+
 ngx_int_t check_contains_in_str(ngx_http_request_t* r, char *small_str, char * big_str, int case_sensitive) {
     if (small_str == NULL || big_str == NULL)
         return NGX_HTTP_ACL_FAIL;
@@ -923,21 +932,19 @@ ngx_int_t check_contains_in_str(ngx_http_request_t* r, char *small_str, char * b
         else
             return NGX_HTTP_ACL_FAIL;
     }
-    char * lower_small = ngx_http_acl_clone_c_str(r, small_str);
-    char * lower_big = ngx_http_acl_clone_c_str(r, big_str);
 
-    if (lower_small == NULL || lower_big == NULL)
-        return NGX_HTTP_ACL_FAIL;
-
-    make_lower_case_str(lower_small);
-    make_lower_case_str(lower_big);
-
-    ngx_int_t ret = NGX_HTTP_ACL_FAIL;
-    
-    if (ngx_strstr(lower_big, lower_small) != NULL)
-        ret = NGX_HTTP_ACL_SUCCESS;
-
-    return ret;
+    /* Case-insensitive strstr (an empty small_str matches, as strstr does). */
+    const u_char *b = (const u_char *) big_str;
+    const u_char *s = (const u_char *) small_str;
+    for (;; b++) {
+        size_t k = 0;
+        while (s[k] != '\0' && acl_lower(b[k]) == acl_lower(s[k]))
+            k++;
+        if (s[k] == '\0')
+            return NGX_HTTP_ACL_SUCCESS;
+        if (*b == '\0')
+            return NGX_HTTP_ACL_FAIL;
+    }
 }
 
 ngx_int_t check_http_request_method_in_str(ngx_http_request_t * r, char * str_value) {
@@ -1116,23 +1123,31 @@ ngx_int_t compare_header_value_in_list(ngx_http_request_t* r, char * str_value, 
         return NGX_HTTP_ACL_FAIL;
     }
 
-    char * str_temp = ngx_http_acl_clone_c_str(r, str_value_list);
-
-    if (str_temp == NULL)
-        return NGX_HTTP_ACL_FAIL;
-    
-    remove_space_in_str(str_temp);
-
-    char *save_ptr;
-    char *token = strtok_r(str_temp, ",", &save_ptr);
-    
-    while (token != NULL) {
-        if (compare_case_insensitive(r, str_value, token) == NGX_HTTP_ACL_SUCCESS) {
-            return NGX_HTTP_ACL_SUCCESS;
+    /* Same result as copying the list, removing every ' ', splitting it on
+     * ',' (empty tokens skipped) and comparing each token case-insensitively
+     * with str_value, without the copy: spaces are skipped while comparing. */
+    const u_char *p = (const u_char *) str_value_list;
+    for (;;) {
+        const u_char *v = (const u_char *) str_value;
+        ngx_int_t nonempty = 0, equal = 1;
+        while (*p != ',' && *p != '\0') {
+            u_char c = *p++;
+            if (c == ' ')
+                continue;
+            nonempty = 1;
+            if (equal) {
+                if (*v != '\0' && acl_lower(*v) == acl_lower(c))
+                    v++;
+                else
+                    equal = 0;
+            }
         }
-        token = strtok_r(NULL, ",", &save_ptr);
+        if (nonempty && equal && *v == '\0')
+            return NGX_HTTP_ACL_SUCCESS;
+        if (*p == '\0')
+            return NGX_HTTP_ACL_FAIL;
+        p++;
     }
-    return NGX_HTTP_ACL_FAIL;
 }
 
 ngx_int_t compare_ip_in_ip_list(ngx_http_request_t* r, char * ip_addr, char *ip_addr_list) {
@@ -1375,22 +1390,16 @@ char *ngx_http_acl_clone_c_str(ngx_http_request_t* r, char * src) {
 ngx_int_t compare_case_insensitive(ngx_http_request_t* r, char * str1, char *str2) {
     if (str1 == NULL || str2 == NULL)
         return NGX_HTTP_ACL_FAIL;
-    
-    char * lower_str1 = ngx_http_acl_clone_c_str(r, str1);
-    char * lower_str2 = ngx_http_acl_clone_c_str(r, str2);
 
-    if (lower_str1 == NULL || lower_str2 == NULL)
-        return NGX_HTTP_ACL_FAIL;
-
-    make_lower_case_str(lower_str1);
-    make_lower_case_str(lower_str2);
-
-    ngx_int_t ret = NGX_HTTP_ACL_FAIL;
-    
-    if (ngx_strcmp(lower_str1, lower_str2) == 0)
-        ret = NGX_HTTP_ACL_SUCCESS;
-
-    return ret;
+    const u_char *a = (const u_char *) str1;
+    const u_char *b = (const u_char *) str2;
+    for (;;) {
+        u_char ca = acl_lower(*a++), cb = acl_lower(*b++);
+        if (ca != cb)
+            return NGX_HTTP_ACL_FAIL;
+        if (ca == '\0')
+            return NGX_HTTP_ACL_SUCCESS;
+    }
 }
 
 

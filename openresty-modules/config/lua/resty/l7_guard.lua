@@ -95,26 +95,110 @@ end
 
 _M.get_config = get_config
 
+local byte, find = string.byte, string.find
+
+--- 127.*, 10.*, 192.168.*, 172.16-31.* by bytes (no substrings per request).
+local function is_private_v4(ip)
+    local a, b, c, d = byte(ip, 1, 4)
+    if a ~= 49 then                                 -- "1"
+        return false
+    end
+    if b == 48 then                                 -- "10."
+        return c == 46
+    end
+    if d ~= 46 then
+        return false
+    end
+    if b == 50 and c == 55 then                     -- "127."
+        return true
+    end
+    if b == 57 and c == 50 then                     -- "192.168."
+        local e, f, g, h = byte(ip, 5, 8)
+        return e == 49 and f == 54 and g == 56 and h == 46
+    end
+    if b == 55 and c == 50 then                     -- "172.16." .. "172.31."
+        local e, f, g = byte(ip, 5, 7)
+        if g ~= 46 then
+            return false
+        end
+        return (e == 49 and f >= 54 and f <= 57) or (e == 50 and f >= 48 and f <= 57)
+            or (e == 51 and (f == 48 or f == 49))
+    end
+    return false
+end
+
+-- $server_addr is always one of this host's addresses, so a client IP that is
+-- not one of them can skip reading it (a per-request ngx.var lookup). The
+-- IPv4 address list (getifaddrs) is refreshed every LOCAL_ADDRS_TTL seconds;
+-- without it every request reads $server_addr as before.
+local LOCAL_ADDRS_TTL = 60
+local local_addrs, local_addrs_at = nil, -LOCAL_ADDRS_TTL
+local ffi_ok, ffi = pcall(require, "ffi")
+if ffi_ok then
+    ffi_ok = pcall(ffi.cdef, [[
+        struct l7g_ifaddrs {
+            struct l7g_ifaddrs *ifa_next;
+            char *ifa_name;
+            unsigned int ifa_flags;
+            void *ifa_addr;
+            void *ifa_netmask;
+            void *ifa_ifu;
+            void *ifa_data;
+        };
+        int getifaddrs(struct l7g_ifaddrs **ifap);
+        void freeifaddrs(struct l7g_ifaddrs *ifa);
+    ]])
+end
+
+local function load_local_addrs()
+    local pp = ffi.new("struct l7g_ifaddrs *[1]")
+    if ffi.C.getifaddrs(pp) ~= 0 then
+        return nil
+    end
+    local set = {}
+    local ifa = pp[0]
+    while ifa ~= nil do
+        if ifa.ifa_addr ~= nil then
+            local sa = ffi.cast("const uint8_t *", ifa.ifa_addr)
+            -- sockaddr_in: sa_family (host order, AF_INET = 2), port, address.
+            if ffi.cast("const uint16_t *", sa)[0] == 2 then
+                set[sa[4] .. "." .. sa[5] .. "." .. sa[6] .. "." .. sa[7]] = true
+            end
+        end
+        ifa = ifa.ifa_next
+    end
+    ffi.C.freeifaddrs(pp[0])
+    return set
+end
+
+local function maybe_local(ip)
+    if not ffi_ok then
+        return true
+    end
+    local now = ngx.now()
+    if now - local_addrs_at >= LOCAL_ADDRS_TTL then
+        local_addrs_at = now
+        local ok, set = pcall(load_local_addrs)
+        local_addrs = ok and set or nil
+    end
+    return local_addrs == nil or local_addrs[ip] == true
+end
+
 local function is_exempt(ip, cfg)
-    if ip:find(":", 1, true) then
+    if find(ip, ":", 1, true) then
         -- IPv6: XDP blocked_ips is IPv4-only.
         return true
     end
-    if ip:sub(1, 4) == "127." or ip:sub(1, 3) == "10." or ip:sub(1, 8) == "192.168." then
+    if is_private_v4(ip) then
         return true
     end
-    local b2 = ip:match("^172%.(%d+)%.")
-    if b2 then
-        b2 = tonumber(b2)
-        if b2 >= 16 and b2 <= 31 then
-            return true
-        end
-    end
-    if ip == ngx.var.server_addr then
+    if cfg.allow_set[ip] == true then
         return true
     end
-    return cfg.allow_set[ip] == true
+    return maybe_local(ip) and ip == ngx.var.server_addr
 end
+
+_M._is_exempt = is_exempt
 
 local function count(dict, kind, ip, bucket, ttl)
     local v = dict:incr("c:" .. kind .. ":" .. ip .. ":" .. bucket, 1, 0, ttl)
