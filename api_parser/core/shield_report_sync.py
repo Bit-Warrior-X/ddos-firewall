@@ -79,42 +79,24 @@ def _note_dropped(kind: str, status) -> None:
         _last_drop_log = now
 
 
-_lpop_count_supported = None  # Redis >= 6.2: LPOP key count
+def _peek_batch(rcli, count: int) -> list:
+    """Read up to count items from the head of the queue without removing
+    them: they leave the queue only once handled (_ack), so a restart or
+    crash mid-batch resends them instead of losing them."""
+    return rcli.lrange(RedisClient.SHIELD_REPORT_QUEUE, 0, count - 1) or []
 
 
-def _supports_lpop_count(rcli) -> bool:
-    global _lpop_count_supported
-    if _lpop_count_supported is None:
-        try:
-            version = str(rcli.info("server").get("redis_version") or "0")
-            parts = [int(p) for p in version.split(".")[:2]]
-            _lpop_count_supported = tuple(parts) >= (6, 2)
-        except Exception:
-            return False
-    return _lpop_count_supported
-
-
-def _pop_batch(rcli, count: int) -> list:
-    """Atomically pop up to count items from the head of the queue."""
-    key = RedisClient.SHIELD_REPORT_QUEUE
-    if _supports_lpop_count(rcli):
-        return rcli.lpop(key, count) or []
-    # Redis < 6.2: LRANGE + LTRIM inside MULTI is the same atomic pop.
-    pipe = rcli.pipeline(transaction=True)
-    pipe.lrange(key, 0, count - 1)
-    pipe.ltrim(key, count, -1)
-    items, _ = pipe.execute()
-    return items or []
-
-
-def _requeue_front(rcli, raws: list) -> None:
-    """Put unsent items back at the head, keeping their original order."""
+def _ack(rcli, raws: list) -> None:
+    """Remove handled items (sent, or dropped as undeliverable). LREM by
+    value, not LTRIM by count: enqueue may trim the head when the queue is
+    at its cap, so positions are not stable."""
     if not raws:
         return
-    try:
-        rcli.lpush(RedisClient.SHIELD_REPORT_QUEUE, *reversed(raws))
-    except Exception:
-        pass
+    key = RedisClient.SHIELD_REPORT_QUEUE
+    pipe = rcli.pipeline(transaction=False)
+    for raw in raws:
+        pipe.lrem(key, 1, raw)
+    pipe.execute()
 
 
 def _parse(raw):
@@ -185,11 +167,12 @@ def _flush_once(batch_max: int, workers: int = 1) -> tuple:
 
     The panel takes one event per POST; with workers > 1 the batch is split
     into lanes by subject and the lanes are posted concurrently (per-subject
-    order is kept). Unsent events go back to the head in queue order.
+    order is kept). Events are read without removing them and removed once
+    handled; unsent ones stay at the head in queue order.
     """
     rcli = RedisClient.get_client()
     batch_max = max(1, batch_max)
-    batch = _pop_batch(rcli, batch_max)
+    batch = _peek_batch(rcli, batch_max)
     workers = max(1, workers)
     lanes = [[] for _ in range(workers)]
     for idx, raw in enumerate(batch):
@@ -216,9 +199,10 @@ def _flush_once(batch_max: int, workers: int = 1) -> tuple:
         retry = retry or lane_retry
         if exc is not None and error is None:
             error = exc
-    if unsent:
-        unsent.sort()
-        _requeue_front(rcli, [batch[i] for i in unsent])
+    # Everything not left unsent was handled: sent, dropped by the panel, or
+    # unreadable. Unsent items simply stay at the head for the next try.
+    keep = set(unsent)
+    _ack(rcli, [raw for i, raw in enumerate(batch) if i not in keep])
     if error is not None:
         raise error
     if retry:

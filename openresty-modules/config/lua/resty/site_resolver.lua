@@ -311,6 +311,14 @@ function _M.refresh_domain_map()
         changed = publish_map(dict, map, names, started)
         if changed then
             l1_map, l1_gen = map, dict:get(MAP_GEN_KEY)
+            -- Host-scoped WAF rules are built from this map: have
+            -- resty.acl_manager rebuild them now that it changed. Bumping
+            -- only after publishing means a rebuild never reads the old map
+            -- and then counts as current.
+            local state = ngx.shared.acl_init_state
+            if state then
+                state:incr("acl_config_version", 1, 0)
+            end
         end
     end
     return map, changed
