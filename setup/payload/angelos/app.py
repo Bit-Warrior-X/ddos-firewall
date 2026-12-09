@@ -1,47 +1,20 @@
 # app.py
-"""Main Flask application entry point - minimal wrapper for compiled app factory."""
-import io
+"""Main Flask application entry point - minimal wrapper for compiled app factory.
+
+Production: gunicorn -c gunicorn_conf.py app:app (one gthread worker; the hook
+there starts the background workers). `python app.py` still works as a fallback
+with the Werkzeug server.
+"""
 import os
 import sys
-import threading
-import time
 
+# Plain module next to app.py; gunicorn_conf.py uses it too (master process).
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from stamped_log import install_log_redirect
 
-class _StampedLog(io.TextIOBase):
-    """Line-buffered writer that prefixes each line with the local time."""
-
-    def __init__(self, raw) -> None:
-        self._raw = raw
-        self._lock = threading.Lock()
-        self._partial = ""
-
-    def writable(self) -> bool:
-        return True
-
-    def write(self, text: str) -> int:
-        with self._lock:
-            lines = (self._partial + text).split("\n")
-            self._partial = lines.pop()
-            if lines:
-                stamp = time.strftime("[%Y-%m-%d %H:%M:%S] ")
-                self._raw.write("".join(stamp + line + "\n" for line in lines))
-                self._raw.flush()
-        return len(text)
-
-    def flush(self) -> None:
-        self._raw.flush()
-
-
-_log_file = os.environ.get("ANGELOS_LOG_FILE", "").strip()
-if _log_file:
-    # O_APPEND: writes land at the end even after log_retention truncates the file.
-    os.makedirs(os.path.dirname(_log_file), exist_ok=True)
-    _fd = os.open(_log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    os.dup2(_fd, 1)
-    os.dup2(_fd, 2)
-    os.close(_fd)
-    _raw = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
-    sys.stdout = sys.stderr = _StampedLog(_raw)
+_log_file = install_log_redirect()
 
 import logging
 from core.app_factory import create_app, initialize_app, cleanup_on_exit
