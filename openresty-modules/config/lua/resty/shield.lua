@@ -7,6 +7,7 @@ local lrucache = require "resty.lrucache"
 local shield_config = require "resty.shield_config"
 local shield_xtream = require "resty.shield_xtream"
 local shield_decisions = require "resty.shield_decisions"
+local shield_isp = require "resty.shield_isp"
 local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
@@ -84,25 +85,6 @@ local function normalize_asn(v)
     return n
 end
 
---- Classify an ISP name: returns is_tor, class ("vpn" | "datacenter" | nil).
-local function isp_class(isp)
-    local low = (isp or ""):lower()
-    if low:find("tor", 1, true) then
-        return true, nil
-    end
-    if low:find("vpn", 1, true) or low:find("proxy", 1, true) then
-        return false, "vpn"
-    end
-    if low:find("hosting", 1, true) or low:find("cloud", 1, true)
-        or low:find("data.?center") or low:find("colo", 1, true)
-        or low:find("amazon", 1, true) or low:find("google", 1, true)
-        or low:find("digitalocean", 1, true) or low:find("ovh", 1, true)
-        or low:find("hetzner", 1, true) or low:find("microsoft", 1, true) then
-        return false, "datacenter"
-    end
-    return false, nil
-end
-
 --- Cached per-IP facts: { asn = n|false, isp = string, isp_tor = bool, isp_class = str|false }.
 local function ipinfo(ip)
     local info = ipinfo_cache:get(ip)
@@ -118,7 +100,7 @@ local function ipinfo(ip)
         asn = normalize_asn(geo_lookup.asn(ip))
     end
     local isp = select(3, geo_lookup.get(ip)) or ""
-    local is_tor, cls = isp_class(isp)
+    local is_tor, cls = shield_isp.classify(isp)
     info = {
         asn = asn or false,
         isp = isp,
