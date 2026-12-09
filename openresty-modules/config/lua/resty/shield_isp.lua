@@ -31,6 +31,8 @@ local CONSUMER_WORDS = {
     wireless = true, residential = true, dsl = true,
 }
 
+local CONSUMER_SUFFIXES = { "fiber", "fibre", "broadband" }
+
 local VPN_WORDS = { vpn = true, proxy = true, proxies = true }
 
 local function words(name)
@@ -42,6 +44,28 @@ local function words(name)
         end
     end
     return set, list
+end
+
+--- True when the name says consumer access (fiber, cable, broadband...).
+--- Used to overrule a datacenter ASN list entry: those lists carry some
+--- residential ISPs ("LTD Broadband", "The Cable of St. Kitts").
+function _M.is_consumer(isp)
+    if type(isp) ~= "string" or isp == "" then
+        return false
+    end
+    local set = words(isp:lower())
+    for w in pairs(set) do
+        if CONSUMER_WORDS[w] then
+            return true
+        end
+        -- Glued brand names: CITYLINKFIBER, ACMEBROADBAND.
+        for _, suffix in ipairs(CONSUMER_SUFFIXES) do
+            if #w > #suffix and w:sub(-#suffix) == suffix then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 --- Classify an ISP name: returns is_tor, class ("vpn" | "datacenter" | nil).

@@ -169,6 +169,16 @@ SHIELD_FEED_TOR_URL = os.environ.get(
     "https://check.torproject.org/torbulkexitlist",
 )
 
+# VPN / datacenter ASN lists for Block VPN / Block datacenter (empty URL = off)
+SHIELD_FEED_VPN_ASN_URL = os.environ.get(
+    "SHIELD_FEED_VPN_ASN_URL",
+    "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/vpn/ASN.txt",
+)
+SHIELD_FEED_DC_ASN_URL = os.environ.get(
+    "SHIELD_FEED_DC_ASN_URL",
+    "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/datacenter/ASN.txt",
+)
+
 # Redis configuration
 REDIS_SOCK = "/tmp/redis.sock"
 REDIS_DB = 0

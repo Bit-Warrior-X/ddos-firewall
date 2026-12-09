@@ -31,6 +31,15 @@ TOR_EXITS_KEY = "shield:feeds:tor"
 TOR_MIN_EXITS = 100
 DEFAULT_TOR_URL = "https://check.torproject.org/torbulkexitlist"
 
+# VPN / datacenter ASNs for Block VPN / Block datacenter (X4BNet lists_vpn),
+# read by Athens resty.shield_asn_lists. Like Tor, not a deny list.
+ASN_LISTS_KEY = "shield:feeds:asn"
+DEFAULT_VPN_ASN_URL = "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/vpn/ASN.txt"
+DEFAULT_DC_ASN_URL = "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/datacenter/ASN.txt"
+# Live lists have ~25 VPN and ~950 datacenter ASNs; far fewer is a bad fetch.
+ASN_MIN = {"vpn": 5, "dc": 100}
+_ASN_RE = re.compile(r"^\s*AS(\d+)\b", re.IGNORECASE)
+
 
 def _parse_feed_text(text: str) -> List[str]:
     out: List[str] = []
@@ -200,6 +209,64 @@ def sync_tor_exits(url: str) -> Dict:
     return state
 
 
+def _parse_asn_list(text: str) -> List[int]:
+    """Lines like "AS16509 # AMAZON-02"; anything else is skipped."""
+    out: List[int] = []
+    seen: Set[int] = set()
+    for line in (text or "").splitlines():
+        m = _ASN_RE.match(line)
+        if not m:
+            continue
+        asn = int(m.group(1))
+        if 0 < asn < 2**32 and asn not in seen:
+            seen.add(asn)
+            out.append(asn)
+    return out
+
+
+def sync_asn_lists(urls: Dict[str, str]) -> Dict:
+    """Fetch the VPN and datacenter ASN lists into Redis. A list whose fetch
+    fails or comes back implausibly short keeps its previous value; the other
+    one still updates."""
+    state: Dict = {"ok": False, "vpn": 0, "dc": 0, "error": ""}
+    rcli = RedisClient.get_client()
+    try:
+        prev = json.loads(rcli.get(ASN_LISTS_KEY) or "{}")
+        if not isinstance(prev, dict):
+            prev = {}
+    except Exception:
+        prev = {}
+    doc = {"vpn": prev.get("vpn") or [], "dc": prev.get("dc") or []}
+    errors = []
+    fresh = 0
+    for name in ("vpn", "dc"):
+        url = urls.get(name) or ""
+        if not url:
+            errors.append(f"{name}: url not configured")
+            continue
+        ok, body = _fetch(url)
+        if not ok:
+            errors.append(f"{name}: {body}")
+            continue
+        asns = _parse_asn_list(body)
+        if len(asns) < ASN_MIN[name]:
+            errors.append(f"{name}: only {len(asns)} ASNs; kept the previous list")
+            continue
+        doc[name] = asns
+        fresh += 1
+    state["vpn"], state["dc"] = len(doc["vpn"]), len(doc["dc"])
+    state["error"] = "; ".join(errors)
+    if fresh:
+        doc["updated_at"] = int(time.time())
+        try:
+            rcli.set(ASN_LISTS_KEY, json.dumps(doc, separators=(",", ":")))
+        except Exception as exc:
+            state["error"] = f"redis: {exc}"
+            return state
+    state["ok"] = fresh == 2
+    return state
+
+
 def sync_feeds_once() -> Dict:
     spamhaus_url = getattr(config, "SHIELD_FEED_SPAMHAUS_URL", "")
     firehol_url = getattr(config, "SHIELD_FEED_FIREHOL_URL", "")
@@ -253,11 +320,19 @@ def sync_feeds_once() -> Dict:
     except Exception as exc:
         health["tor"] = {"ok": False, "count": 0, "error": str(exc)}
 
+    try:
+        health["asn"] = sync_asn_lists({
+            "vpn": getattr(config, "SHIELD_FEED_VPN_ASN_URL", DEFAULT_VPN_ASN_URL),
+            "dc": getattr(config, "SHIELD_FEED_DC_ASN_URL", DEFAULT_DC_ASN_URL),
+        })
+    except Exception as exc:
+        health["asn"] = {"ok": False, "vpn": 0, "dc": 0, "error": str(exc)}
+
     RedisClient.store_shield_feeds_health(health)
     print(
         f"[FEEDS] sync ok={health['ok']} cidrs={health['total_cidrs']} "
         f"spamhaus={health['spamhaus']} firehol={health['firehol']} "
-        f"nft={health['nft']} tor={health['tor']}",
+        f"nft={health['nft']} tor={health['tor']} asn={health['asn']}",
         flush=True,
     )
     return health
