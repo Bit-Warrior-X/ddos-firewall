@@ -14,6 +14,7 @@ local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
 local site_attack = require "resty.site_attack"
 local shield_streams = require "resty.shield_streams"
+local shield_smart = require "resty.shield_smart"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
 if not ok_mm then
     maxminddb = nil
@@ -24,7 +25,6 @@ local _M = { _VERSION = "1.0.0" }
 local SHM = "shield_cfg"
 local TRAP_RE = [[(?i)(?:/\.env(?:$|/)|/\.git(?:$|/)|/wp-login\.php|/wp-admin(?:$|/)|/xmlrpc\.php|/vendor/phpunit|/phpmyadmin|/adminer|\.php~|\.bak(?:$|\?)|/cgi-bin/|/actuator/)]]
 
-local SMART_LADDER = { 300, 900, 3600, 21600, 86400 } -- 5m 15m 1h 6h 24h
 
 -- Per-worker cache of per-IP geo facts (ASN, ISP and ISP-derived nettype).
 -- The mmdb is static for the life of a worker, so only the size bounds it.
@@ -195,6 +195,7 @@ local function add_ban(ip, ttl, reason, site_id)
         })
     end
 end
+shield_smart.set_ban(add_ban)
 
 local function refuse(site_id, decision, status, opts)
     opts = opts or {}
@@ -489,40 +490,6 @@ local function mac_scan_check(site_id, ip, mac, settings)
     return false
 end
 
-local function smart_score_and_maybe_ban(site_id, ip, settings, signals)
-    local mode = tostring(settings.smartMode or "monitor"):lower()
-    if mode == "off" then
-        return
-    end
-    local d = dict()
-    if not d then
-        return
-    end
-    local score = 0
-    if signals.flood then score = score + 40 end
-    if signals.errors then score = score + 25 end
-    if signals.failed_login then score = score + 30 end
-    if signals.ua_churn then score = score + 20 end
-    if signals.scan then score = score + 35 end
-    if signals.mac then score = score + 35 end
-    if score < 50 then
-        return
-    end
-    shield_decisions.decision(site_id, "smart", {
-        ip = ip,
-        dry_run = mode ~= "on",
-        detail = "score=" .. tostring(score),
-    })
-    if mode ~= "on" then
-        return
-    end
-    local off_key = "smart:off:" .. ip
-    local offenses = (d:get(off_key) or 0) + 1
-    d:set(off_key, offenses, 86400)
-    local ttl = SMART_LADDER[math.min(offenses, #SMART_LADDER)]
-    add_ban(ip, ttl, "smart", site_id)
-end
-
 --- Main access-phase entry. Returns true if request was refused (exited).
 function _M.run(site_id, opts)
     opts = opts or {}
@@ -703,23 +670,8 @@ function _M.run(site_id, opts)
         return true
     end
 
-    -- Smart signals: light UA churn sample (general rule; off by default)
-    local d = dict()
-    if d and settings.smartMode and settings.smartMode ~= "off" then
-        local ua = ngx.var.http_user_agent or ""
-        local ua_key = "ua:" .. site_id .. ":" .. ip
-        local prev = d:get(ua_key)
-        if prev and prev ~= ua and ua ~= "" then
-            local churn = d:incr("uac:" .. site_id .. ":" .. ip, 1, 0, 600) or 1
-            if churn >= 8 then
-                smart_score_and_maybe_ban(site_id, ip, settings, { ua_churn = true })
-            end
-        end
-        -- Skip the shared-dict write when the UA is unchanged (common case).
-        if ua ~= "" and prev ~= ua then
-            d:set(ua_key, ua, 600)
-        end
-    end
+    -- Smart detection: User-Agent churn now, answers in the log phase.
+    shield_smart.observe_ua(site_id, ip, settings)
 
     if not xtream then
         return false
@@ -761,7 +713,8 @@ function _M.run(site_id, opts)
                 detail = "mac_count=" .. tostring(n),
                 ban_ttl = ban,
             })
-            smart_score_and_maybe_ban(site_id, ip, settings, { mac = true, scan = true })
+            shield_smart.signal(site_id, ip, settings, "mac")
+            shield_smart.signal(site_id, ip, settings, "scan")
             return true
         end
     end
@@ -778,12 +731,15 @@ function _M.run(site_id, opts)
         end
     end
 
+    shield_smart.mark(site_id, ip, settings)
     return false
 end
 
 --- Log phase: end this request's open stream (resty.shield_streams).
+-- (Name kept for resty.log_phase.) Also counts the answer for smart detection.
 function _M.log_stream_release()
     shield_streams.log_release()
+    shield_smart.log()
 end
 
 return _M
