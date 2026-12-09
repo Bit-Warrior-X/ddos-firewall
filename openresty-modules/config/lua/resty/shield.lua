@@ -9,6 +9,7 @@ local shield_xtream = require "resty.shield_xtream"
 local shield_decisions = require "resty.shield_decisions"
 local shield_isp = require "resty.shield_isp"
 local shield_tor = require "resty.shield_tor"
+local shield_asn_lists = require "resty.shield_asn_lists"
 local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
@@ -140,12 +141,9 @@ local function nettype_of(ip, asn)
     if shield_tor.is_exit(ip) then
         return "tor"
     end
-    local d = dict()
-    if asn and asn > 0 and d and d:get("vpn_asn:" .. tostring(asn)) then
-        return "vpn"
-    end
-    if asn and asn > 0 and d and d:get("dc_asn:" .. tostring(asn)) then
-        return "datacenter"
+    local listed = shield_asn_lists.classify(asn)
+    if listed then
+        return listed
     end
     return info.isp_class or nil
 end
