@@ -31,5 +31,16 @@ put(cjson.encode({ ips = { "6.6.6.6" } }))
 check(st.is_exit("6.6.6.6") == false, "within POLL no Redis read")
 st._reset()
 check(st.is_exit("6.6.6.6"), "after reset the new list is read")
+-- A failed read retries after RETRY, not POLL.
+local site_resolver = require "resty.site_resolver"
+st._reset()
+st.POLL, st.RETRY = 300, 0.2
+site_resolver.mark_redis_down("test")
+local down = site_resolver.redis_down()
+check(st.is_exit("6.6.6.6") == false, "redis down: nothing yet")
+-- clear the breaker the way it expires, then wait past RETRY
+ngx.shared.site_resolver:flush_all()
+ngx.sleep(0.3)
+check(not down or st.is_exit("6.6.6.6"), "retried after RETRY, not POLL (breaker seen: " .. tostring(down) .. ")")
 red:del(st.KEY)
 ngx.say("passes=", passes, " fails=", fails)
