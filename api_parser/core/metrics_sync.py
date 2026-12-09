@@ -173,7 +173,11 @@ def _sparta_timestamps(after: int = 0) -> Tuple[bool, Any]:
     if after > 0 and time.monotonic() >= _after_off_until:
         parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS", str(int(after))])
         if parsed.get("status") != "success":
-            _after_off_until = time.monotonic() + _AFTER_RETRY_SEC
+            # Only an old Sparta's "Usage failed" means the argument is not
+            # understood. Sparta down, restarting or license-locked is not a
+            # reason to send the ~1 MB full list for the next 10 minutes.
+            if "usage" in str(parsed).lower():
+                _after_off_until = time.monotonic() + _AFTER_RETRY_SEC
             parsed = None
     if parsed is None:
         parsed = execute_sparta_command(["TRAFFIC_TIMESTAMPS"])

@@ -149,11 +149,15 @@ local function bump_version()
     if not state then
         return
     end
+    -- Refresh the domain map first: invalidate_domain_cache() can yield
+    -- while it rebuilds, and a request that saw the new version meanwhile
+    -- would rebuild the rules from the old map and mark them applied.
+    -- (A map that changed also bumps the version from site_resolver.)
+    site_resolver.invalidate_domain_cache()
     local v = state:incr(VERSION_KEY, 1, 0)
     if not v then
         state:set(VERSION_KEY, 1, 0)
     end
-    site_resolver.invalidate_domain_cache()
 end
 
 local function current_version()

@@ -30,7 +30,12 @@ local str_find    = string.find
 local _M = { _VERSION = "1.0.0" }
 
 local UPSTREAM_NAME      = "athens_origin"
-local KEEPALIVE_IDLE_SEC = 60
+-- Idle pooled origin connections are dropped before the origin can close
+-- them: common origin idle timeouts are 5 s (Node.js, Apache). A request
+-- sent on a connection the origin already closed fails, and nginx does not
+-- retry POST / PATCH on another one (no non_idempotent in
+-- proxy_next_upstream), so a longer idle time meant sporadic 502s on forms.
+local KEEPALIVE_IDLE_SEC = 4
 local KEEPALIVE_MAX_REQS = 1000
 
 local PASS = {
