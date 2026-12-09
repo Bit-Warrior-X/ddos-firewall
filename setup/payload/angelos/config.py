@@ -149,6 +149,8 @@ SHIELD_MAC_SCAN_REPORT_URL = f"{API_BASE_URL}/report_mac_scan"
 SHIELD_DECISION_REPORT_URL = f"{API_BASE_URL}/report_shield_decision"
 SHIELD_REPORT_FLUSH_INTERVAL = float(os.environ.get("SHIELD_REPORT_FLUSH_INTERVAL", "2"))
 SHIELD_REPORT_BATCH_MAX = int(os.environ.get("SHIELD_REPORT_BATCH_MAX", "50"))
+# Concurrent panel POSTs (one event each); events about one subject stay in order.
+SHIELD_REPORT_WORKERS = int(os.environ.get("SHIELD_REPORT_WORKERS", "4"))
 
 # Shared bad-IP feeds (Spamhaus DROP + FireHOL level1)
 SHIELD_FEED_SYNC_INTERVAL = int(os.environ.get("SHIELD_FEED_SYNC_INTERVAL", "3600"))
@@ -159,6 +161,22 @@ SHIELD_FEED_SPAMHAUS_URL = os.environ.get(
 SHIELD_FEED_FIREHOL_URL = os.environ.get(
     "SHIELD_FEED_FIREHOL_URL",
     "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
+)
+
+# Tor Project exit list for Proxy Shield "Block Tor" (empty URL turns it off)
+SHIELD_FEED_TOR_URL = os.environ.get(
+    "SHIELD_FEED_TOR_URL",
+    "https://check.torproject.org/torbulkexitlist",
+)
+
+# VPN / datacenter ASN lists for Block VPN / Block datacenter (empty URL = off)
+SHIELD_FEED_VPN_ASN_URL = os.environ.get(
+    "SHIELD_FEED_VPN_ASN_URL",
+    "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/vpn/ASN.txt",
+)
+SHIELD_FEED_DC_ASN_URL = os.environ.get(
+    "SHIELD_FEED_DC_ASN_URL",
+    "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/input/datacenter/ASN.txt",
 )
 
 # Redis configuration
@@ -185,3 +203,27 @@ GEODB_DOWNLOAD_HOSTS = (
 )
 L4_INFRA_WHITELIST_IPS = ()
 
+
+# --- Panel request signing, Phase 1 (utils/auth.py) -----------------------
+# Every /API/* route accepts X-Dorian-Timestamp + X-Dorian-Signature (v1) or,
+# until the panel stops sending it, the legacy agent token.
+API_SIGNATURE_MAX_SKEW = 300          # seconds either side of the edge clock
+API_SIGNATURE_REPLAY_WINDOW = 600     # a signature seen this recently -> 401 replayed
+API_SIGNATURE_REPLAY_MAX = 100000     # in-memory replay cache bound
+# False = log auth failures but let routes fall back to their own legacy checks
+# (escape hatch only; routes without a token decorator are then unauthenticated).
+API_AUTH_ENFORCE = True
+# Advertise "auth_caps": ["hmac-v1"] in report_edge_metrics. The panel then
+# stops sending the token to this edge: set ONLY after Phase 1 is deployed.
+ADVERTISE_HMAC_V1 = False
+
+# Previous server_public_key.pem keeps verifying sites/*.dlic this long after
+# an edge license renewal replaced it (core/license_token.py).
+PREV_PUBKEY_GRACE_DAYS = 30
+
+# Report bodies stay far below the panel's 8 MiB limit.
+METRICS_SYNC_MAX_POST_BYTES = 1024 * 1024
+CACHE_HIT_MAX_POST_BYTES = 1024 * 1024
+
+# GET /API/access_logs -> Athens :9000/access_logs (signed) read timeout.
+ACCESS_LOGS_PROXY_TIMEOUT = 120
