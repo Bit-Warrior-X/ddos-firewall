@@ -163,6 +163,12 @@ SHIELD_FEED_FIREHOL_URL = os.environ.get(
     "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset",
 )
 
+# Tor Project exit list for Proxy Shield "Block Tor" (empty URL turns it off)
+SHIELD_FEED_TOR_URL = os.environ.get(
+    "SHIELD_FEED_TOR_URL",
+    "https://check.torproject.org/torbulkexitlist",
+)
+
 # Redis configuration
 REDIS_SOCK = "/tmp/redis.sock"
 REDIS_DB = 0

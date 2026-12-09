@@ -1,8 +1,10 @@
 # core/feed_sync.py
-"""Sync Spamhaus DROP + FireHOL level1 into Redis (Athens deny) + optional nft."""
+"""Sync Spamhaus DROP + FireHOL level1 into Redis (Athens deny) + optional nft,
+and the Tor exit list for Proxy Shield's per-site Block Tor."""
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import threading
 import time
@@ -21,6 +23,13 @@ NFT_FAMILY = "inet"
 NFT_TABLE = getattr(config, "L7_NFT_TABLE", "dorian")
 NFT_FEED_SET = "shield_feeds"
 NFT_FEED_CHAIN = "feeds"
+
+# Read by Athens resty.shield_tor. Not a deny list: only sites with Block Tor
+# refuse these addresses, so they stay out of the nft feed set.
+TOR_EXITS_KEY = "shield:feeds:tor"
+# A real list has ~1000+ exits; far fewer means a broken or truncated fetch.
+TOR_MIN_EXITS = 100
+DEFAULT_TOR_URL = "https://check.torproject.org/torbulkexitlist"
 
 
 def _parse_feed_text(text: str) -> List[str]:
@@ -143,6 +152,54 @@ def _apply_nft_locked(esc, cidrs: List[str]) -> Tuple[bool, str]:
     return False, f"nft apply: {err}"
 
 
+def _parse_tor_exits(text: str) -> List[str]:
+    """One address per line (IPv4 or IPv6); anything else is skipped."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            ip = str(ipaddress.ip_address(line.split()[0]))
+        except ValueError:
+            continue
+        if ip not in seen:
+            seen.add(ip)
+            out.append(ip)
+    return out
+
+
+def sync_tor_exits(url: str) -> Dict:
+    """Fetch the Tor exit list into Redis. A failed or implausibly short fetch
+    keeps the previous list (Block Tor must not silently empty)."""
+    state: Dict = {"ok": False, "count": 0, "error": ""}
+    if not url:
+        state["error"] = "url not configured"
+        return state
+    ok, body = _fetch(url)
+    if not ok:
+        state["error"] = body
+        return state
+    ips = _parse_tor_exits(body)
+    state["count"] = len(ips)
+    if len(ips) < TOR_MIN_EXITS:
+        state["error"] = f"only {len(ips)} exits; kept the previous list"
+        return state
+    try:
+        RedisClient.get_client().set(
+            TOR_EXITS_KEY,
+            json.dumps(
+                {"ips": ips, "updated_at": int(time.time())},
+                separators=(",", ":"),
+            ),
+        )
+        state["ok"] = True
+    except Exception as exc:
+        state["error"] = f"redis: {exc}"
+    return state
+
+
 def sync_feeds_once() -> Dict:
     spamhaus_url = getattr(config, "SHIELD_FEED_SPAMHAUS_URL", "")
     firehol_url = getattr(config, "SHIELD_FEED_FIREHOL_URL", "")
@@ -190,11 +247,17 @@ def sync_feeds_once() -> Dict:
             )
         health["nft"] = {"ok": nft_ok, "detail": nft_detail}
 
+    tor_url = getattr(config, "SHIELD_FEED_TOR_URL", DEFAULT_TOR_URL)
+    try:
+        health["tor"] = sync_tor_exits(tor_url)
+    except Exception as exc:
+        health["tor"] = {"ok": False, "count": 0, "error": str(exc)}
+
     RedisClient.store_shield_feeds_health(health)
     print(
         f"[FEEDS] sync ok={health['ok']} cidrs={health['total_cidrs']} "
         f"spamhaus={health['spamhaus']} firehol={health['firehol']} "
-        f"nft={health['nft']}",
+        f"nft={health['nft']} tor={health['tor']}",
         flush=True,
     )
     return health
