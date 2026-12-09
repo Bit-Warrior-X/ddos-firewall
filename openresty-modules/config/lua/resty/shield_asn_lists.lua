@@ -18,6 +18,7 @@ local _M = {}
 local REDIS_SOCK = "unix:/tmp/redis.sock"
 _M.KEY = "shield:feeds:asn"
 _M.POLL = 300
+_M.RETRY = 5
 
 local vpn, dc = {}, {}
 local last_raw
@@ -43,7 +44,11 @@ local function refresh()
         return
     end
     checked_at = now
+    -- A failed read retries after RETRY seconds, not a whole POLL (see
+    -- resty.shield_tor).
+    local retry_at = now - _M.POLL + _M.RETRY
     if site_resolver.redis_down() then
+        checked_at = retry_at
         return
     end
     local red = redis:new()
@@ -51,11 +56,13 @@ local function refresh()
     local ok, err = red:connect(REDIS_SOCK, { pool = "athens_redis_db0" })
     if not ok then
         site_resolver.mark_redis_down(err)
+        checked_at = retry_at
         return
     end
     local raw, gerr = red:get(_M.KEY)
     if gerr then
         red:close()
+        checked_at = retry_at
         return
     end
     red:set_keepalive(10000, 100)

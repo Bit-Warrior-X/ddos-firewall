@@ -48,5 +48,16 @@ for _, c in ipairs(cases) do
             c[1], tostring(tor), tostring(cls), tostring(c[2]), tostring(c[3])))
     end
 end
-print(("checks=%d fails=%d"):format(#cases, fails))
+local consumer = {
+    { "LTD Broadband LLC", true }, { "The Cable of St. Kitts", true },
+    { "CITYLINKFIBER", true }, { "Amazon.com, Inc.", false }, { "", false },
+    { "Telstra Mobile", true },
+}
+for _, c in ipairs(consumer) do
+    if isp.is_consumer(c[1]) ~= c[2] then
+        fails = fails + 1
+        print(("FAIL is_consumer(%q) ~= %s"):format(c[1], tostring(c[2])))
+    end
+end
+print(("checks=%d fails=%d"):format(#cases + #consumer, fails))
 os.exit(fails == 0 and 0 or 1)

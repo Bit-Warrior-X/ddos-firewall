@@ -27,5 +27,13 @@ check(al.classify(15169) == "datacenter" and al.classify(16509) == nil, "new set
 al.POLL = 300
 put(cjson.encode({ vpn = {}, dc = { 8075 } }))
 check(al.classify(8075) == nil, "within POLL no Redis read")
+local site_resolver = require "resty.site_resolver"
+al._reset()
+al.POLL, al.RETRY = 300, 0.2
+site_resolver.mark_redis_down("test")
+check(al.classify(8075) == nil, "redis down: nothing yet")
+ngx.shared.site_resolver:flush_all()
+ngx.sleep(0.3)
+check(al.classify(8075) == "datacenter", "retried after RETRY, not POLL")
 red:del(al.KEY)
 ngx.say("passes=", passes, " fails=", fails)

@@ -142,8 +142,13 @@ local function nettype_of(ip, asn)
         return "tor"
     end
     local listed = shield_asn_lists.classify(asn)
-    if listed then
-        return listed
+    if listed == "vpn" then
+        return "vpn"
+    end
+    -- The datacenter ASN list carries some home ISPs; a consumer-access name
+    -- (broadband, cable, fiber...) overrules it.
+    if listed == "datacenter" and not shield_isp.is_consumer(info.isp) then
+        return "datacenter"
     end
     return info.isp_class or nil
 end
