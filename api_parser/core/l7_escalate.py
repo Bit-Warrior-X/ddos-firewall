@@ -120,6 +120,7 @@ _HANDLE_RE = re.compile(r"\s#\s*handle\s+(\d+)\s*$")
 # Serializes list+transaction pairs of feed sync and escalate in this process
 # so a migration never acts on handles the other thread just removed.
 NFT_LOCK = threading.Lock()
+ENSURE_LOCK_WAIT_SEC = 5.0
 
 
 def nft_list_table(family: str = NFT_FAMILY, table: str = NFT_TABLE) -> Optional[Dict[str, Any]]:
@@ -221,8 +222,19 @@ def ensure_nft_table() -> Tuple[bool, str]:
     """Create table/set/l7_escalate chain+drop rule for L7-only escalate and
     migrate the rule out of the legacy shared `input` chain (idempotent).
     Steady state: one `nft list`; changes go in one atomic transaction."""
-    with NFT_LOCK:
+    # The hourly feed apply holds NFT_LOCK for its whole `nft -f` run (up to
+    # 60 s if nft is slow). Escalation must not stall behind it: wait a
+    # little, then check without the lock. If the set and drop rule are
+    # already in place, adding elements needs no lock (nft applies each
+    # command atomically, and the lock only guards rule-handle edits).
+    if not NFT_LOCK.acquire(timeout=ENSURE_LOCK_WAIT_SEC):
+        if _escalate_ready(nft_list_table()):
+            return True, "ok (feed apply running)"
+        return False, "ensure: nft busy (feed apply running)"
+    try:
         return _ensure_locked()
+    finally:
+        NFT_LOCK.release()
 
 
 def _ensure_locked() -> Tuple[bool, str]:
