@@ -1,6 +1,7 @@
 -- Proxy Shield request pipeline (Athens).
 -- General rules, for every site (each off until the site turns it on):
---   feeds → access mode → direct IP → traps → filters → ASN/nettype → smart.
+--   feeds → access mode → direct IP → traps → attack mode → filters →
+--   ASN/nettype → smart.
 -- Shield add-on, only when settings.enabled and profile "xtream":
 --   API rate/auto-ban → user gates → sharing → MAC → streams.
 local ngx = ngx
@@ -11,6 +12,7 @@ local shield_xtream = require "resty.shield_xtream"
 local shield_decisions = require "resty.shield_decisions"
 local geo_lookup = require "resty.geo_lookup"
 local temp_blacklist = require "resty.temp_blacklist"
+local site_attack = require "resty.site_attack"
 local ok_mm, maxminddb = pcall(require, "resty.maxminddb")
 if not ok_mm then
     maxminddb = nil
@@ -657,6 +659,16 @@ function _M.run(site_id, opts)
                 detail = "trap path",
                 ban_ttl = ban,
             })
+            return true
+        end
+    end
+
+    -- Attack mode (general rule; on "auto" by default): while the site is
+    -- under a flood, new IPs get a much lower request budget.
+    do
+        local detail, ban_ttl = site_attack.check(site_id, ip, settings)
+        if detail then
+            refuse(site_id, "attack", 444, { detail = detail, ban_ttl = ban_ttl })
             return true
         end
     end
