@@ -214,8 +214,9 @@ API_SIGNATURE_REPLAY_MAX = 100000     # in-memory replay cache bound
 # (escape hatch only; routes without a token decorator are then unauthenticated).
 API_AUTH_ENFORCE = True
 # Advertise "auth_caps": ["hmac-v1"] in report_edge_metrics. The panel then
-# stops sending the token to this edge: set ONLY after Phase 1 is deployed.
-ADVERTISE_HMAC_V1 = False
+# stops sending the token to this edge. Phase 1 is deployed (Dec 2026); set
+# False only to roll back an edge whose Angelos cannot verify signatures.
+ADVERTISE_HMAC_V1 = True
 
 # Previous server_public_key.pem keeps verifying sites/*.dlic this long after
 # an edge license renewal replaced it (core/license_token.py).
