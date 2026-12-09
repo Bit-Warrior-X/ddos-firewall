@@ -106,6 +106,16 @@ local function mark_blocked_ip(stats_cache, country, site_id, rule_type, rule_id
     end
 end
 
+--- Count a block made outside the ACL engine (Proxy Shield) in the same
+--- blocked-request and block-reason stats as WAF blocks.
+function _M.mark_blocked(site_id, rule_type, rule_id)
+    local stats_cache = ngx.shared.stats_cache
+    if not stats_cache then
+        return
+    end
+    mark_blocked_ip(stats_cache, geo_lookup.country(), site_id, rule_type, rule_id)
+end
+
 local function check_temporaryblacklist()
     local ip = ngx.var.remote_addr
     if not ip or ip == "" then

@@ -2,11 +2,19 @@
 """Proxy Shield settings defaults and normalization (panel camelCase)."""
 from __future__ import annotations
 
+import re
 from copy import deepcopy
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 # Matches plan/PROXY_SHIELD_EDGE_IMPLEMENTATION §4
+# Shield is an opt-in add-on: "enabled" turns on the profile's application
+# checks (Xtream: user blocks, sharing, MAC scans, stream and API limits). The
+# general rules (access mode, direct IP, traps, filters, ASN / nettype, smart)
+# apply to every site and are off until the site turns them on.
 SHIELD_SETTINGS_DEFAULTS: Dict[str, Any] = {
+    "enabled": False,
+    "profile": "xtream",
     "tier": "full",
     "attackMode": "auto",
     "attackThresholdRpm": 3000,
@@ -32,18 +40,19 @@ SHIELD_SETTINGS_DEFAULTS: Dict[str, Any] = {
     "macScanLimit": 10,
     "macScanWindowSeconds": 60,
     "macScanBanMinutes": 120,
-    "smartMode": "monitor",
+    "smartMode": "off",
     "blockVpn": False,
     "blockTor": False,
     "blockDatacenter": False,
     "asnAllow": [],
     "asnDeny": [],
     "denyDirectIp": False,
-    "scanTrapEnabled": True,
+    "scanTrapEnabled": False,
     "scanTrapBanMinutes": 120,
 }
 
 _BOOL_KEYS = {
+    "enabled",
     "whitelistOnly",
     "maintenanceMode",
     "sharingEnabled",
@@ -79,6 +88,7 @@ _INT_KEYS = {
 _FLOAT_KEYS = {"attackMultiple"}
 
 _STR_KEYS = {
+    "profile",
     "tier",
     "attackMode",
     "maintenanceMessage",
@@ -90,6 +100,7 @@ _LIST_STR_KEYS = {"asnAllow", "asnDeny"}
 _ATTACK_MODES = {"off", "auto", "always"}
 _SMART_MODES = {"off", "monitor", "on"}
 _TIERS = {"full", "limited"}
+_PROFILES = {"xtream"}
 
 _FILTER_FIELDS = {
     "user_agent",
@@ -163,14 +174,17 @@ def normalize_settings(raw: Optional[Dict]) -> Dict[str, Any]:
         if key in raw:
             out[key] = _as_str_list(raw[key])
 
+    profile = str(out.get("profile") or "xtream").strip().lower()
+    out["profile"] = profile if profile in _PROFILES else "xtream"
+
     tier = str(out.get("tier") or "full").strip().lower()
     out["tier"] = tier if tier in _TIERS else "full"
 
     attack = str(out.get("attackMode") or "auto").strip().lower()
     out["attackMode"] = attack if attack in _ATTACK_MODES else "auto"
 
-    smart = str(out.get("smartMode") or "monitor").strip().lower()
-    out["smartMode"] = smart if smart in _SMART_MODES else "monitor"
+    smart = str(out.get("smartMode") or "off").strip().lower()
+    out["smartMode"] = smart if smart in _SMART_MODES else "off"
 
     out["maintenanceMessage"] = str(out.get("maintenanceMessage") or "")[:2000]
 
@@ -233,6 +247,32 @@ def normalize_filters(raw: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     return out, None
 
 
+def to_epoch(value: Any) -> Optional[int]:
+    """Expiry as epoch seconds: number, numeric string or RFC 3339 time
+    ("2026-12-08T10:00:00Z", offsets and fractions allowed). None when empty;
+    an unreadable value is kept as-is so Athens fails closed on it."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    # Go sends up to 9 fraction digits; Python 3.10 reads at most 6. Drop them.
+    text = re.sub(r"(T\d\d:\d\d:\d\d)\.\d+", r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return value  # type: ignore[return-value]
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
 def normalize_user_blocks(raw: Any) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     if raw is None:
         return [], None
@@ -252,7 +292,7 @@ def normalize_user_blocks(raw: Any) -> Tuple[List[Dict[str, Any]], Optional[str]
                 "username": username[:200],
                 "permanent": _as_bool(item.get("permanent", True), True),
                 "reason": str(item.get("reason") or "")[:500],
-                "expiresAt": item.get("expiresAt") or item.get("expires_at"),
+                "expiresAt": to_epoch(item.get("expiresAt") or item.get("expires_at")),
             }
         )
     return out, None
@@ -277,7 +317,7 @@ def normalize_closed_users(raw: Any) -> Tuple[List[Dict[str, Any]], Optional[str
             {
                 "username": username[:200],
                 "status": status,
-                "opensAt": item.get("opensAt") or item.get("opens_at"),
+                "opensAt": to_epoch(item.get("opensAt") or item.get("opens_at")),
             }
         )
     return out, None
